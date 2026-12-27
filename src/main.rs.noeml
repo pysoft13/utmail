@@ -1,0 +1,5030 @@
+mod accounts_store;
+mod imap_client;
+mod pdfview;
+mod smtp_client;
+mod vkeyboard;
+
+use accounts_store::{config_path, load_config, save_config, SavedConfig};
+use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke};
+use imap_client::{
+    delete_inbox_message, fetch_inbox_messages, AccountConfig, DeleteOutcome, StoredEmail,
+    SyncMessage, SyncResult,
+};
+use proton_rust::{
+    build_html_view, build_reply_draft, collect_image_srcs, decode_data_uri_image,
+    extract_message_content, inspect_email, message_blocks, Align, Block, MailAttachment,
+    ParsedEmail, Span,
+};
+use smtp_client::{
+    check_attachment_budget, guess_mime, send_mail, OutgoingAttachment, OutgoingMail,
+};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    /// Liste des messages de la boîte active (page d'ouverture).
+    Inbox,
+    /// Lecture d'un message (remplace la liste, bouton « Retour »).
+    Message,
+    /// Rédaction d'une réponse.
+    Compose,
+    /// Visionneuse de PDF (rendu en mémoire).
+    PdfViewer,
+    /// Visionneuse d'image (pièce jointe ou image d'un mail).
+    ImageViewer,
+    Inspector,
+    Accounts,
+}
+
+const PHONE_TARGET_WIDTH: f32 = 400.0;
+
+fn auto_zoom_for(phys_w: f32, phys_h: f32, native_ppp: f32, lomiri: bool) -> f32 {
+    let native = native_ppp.max(0.5);
+    let min_ratio = if lomiri { 1.5 } else { 1.9 };
+    let portrait_phone = phys_h > phys_w * min_ratio && (700.0..=1700.0).contains(&phys_w);
+    if !portrait_phone {
+        return 1.0;
+    }
+    let zoom = (phys_w / PHONE_TARGET_WIDTH) / native;
+    if zoom >= 1.15 {
+        zoom.clamp(1.0, 4.0)
+    } else {
+        1.0
+    }
+}
+
+fn default_vk_mode(desktop_env: Option<&str>) -> VkMode {
+    match desktop_env {
+        Some(d) if d.to_ascii_lowercase().contains("phosh") => VkMode::Never,
+        _ => VkMode::Auto,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VkMode {
+    Auto,
+    Always,
+    Never,
+}
+
+mod pal {
+    use eframe::egui::Color32;
+    pub const BG: Color32 = Color32::from_rgb(15, 17, 22);
+    pub const SURFACE: Color32 = Color32::from_rgb(22, 25, 33);
+    pub const SURFACE_HI: Color32 = Color32::from_rgb(31, 35, 46);
+    pub const HAIRLINE: Color32 = Color32::from_rgb(34, 38, 49);
+    pub const TEXT: Color32 = Color32::from_rgb(234, 237, 244);
+    pub const TEXT_DIM: Color32 = Color32::from_rgb(142, 150, 168);
+    pub const TEXT_FAINT: Color32 = Color32::from_rgb(98, 106, 124);
+    pub const ACCENT: Color32 = Color32::from_rgb(108, 150, 255);
+    pub const ACCENT_BG: Color32 = Color32::from_rgb(52, 96, 214);
+    pub const DANGER: Color32 = Color32::from_rgb(236, 118, 118);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProviderPreset {
+    Gmail,
+    Gmx,
+    LaPosteNet,
+}
+
+impl ProviderPreset {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Gmail => "Gmail",
+            Self::Gmx => "GMX",
+            Self::LaPosteNet => "LaPoste.net",
+        }
+    }
+
+    fn all() -> [Self; 3] {
+        [Self::Gmail, Self::Gmx, Self::LaPosteNet]
+    }
+}
+
+impl AccountConfig {
+    fn from_preset(preset: ProviderPreset) -> Self {
+        match preset {
+            ProviderPreset::Gmail => Self {
+                provider_name: "Gmail".to_string(),
+                email: String::new(),
+                username: String::new(),
+                password: String::new(),
+                imap_host: "imap.gmail.com".to_string(),
+                imap_port: "993".to_string(),
+                imap_security: "SSL/TLS".to_string(),
+                smtp_host: "smtp.gmail.com".to_string(),
+                smtp_port: "465".to_string(),
+                smtp_security: "SSL/TLS".to_string(),
+            },
+            ProviderPreset::Gmx => Self {
+                provider_name: "GMX".to_string(),
+                email: String::new(),
+                username: String::new(),
+                password: String::new(),
+                imap_host: "imap.gmx.com".to_string(),
+                imap_port: "993".to_string(),
+                imap_security: "SSL/TLS".to_string(),
+                smtp_host: "mail.gmx.com".to_string(),
+                smtp_port: "587".to_string(),
+                smtp_security: "STARTTLS".to_string(),
+            },
+            ProviderPreset::LaPosteNet => Self {
+                provider_name: "LaPoste.net".to_string(),
+                email: String::new(),
+                username: String::new(),
+                password: String::new(),
+                imap_host: "imap.laposte.net".to_string(),
+                imap_port: "993".to_string(),
+                imap_security: "SSL/TLS".to_string(),
+                smtp_host: "smtp.laposte.net".to_string(),
+                smtp_port: "587".to_string(),
+                smtp_security: "SSL/TLS".to_string(),
+            },
+        }
+    }
+}
+
+fn is_proton_entry(acc: &AccountConfig) -> bool {
+    let provider = acc.provider_name.to_ascii_lowercase();
+    let host = acc.imap_host.trim();
+    provider.contains("proton") || host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+}
+
+#[allow(dead_code)]
+struct LoadedTexture {
+    label: String,
+    info: String,
+    handle: egui::TextureHandle,
+}
+
+type RemoteImgMsg = (String, Result<([usize; 2], Vec<u8>), String>);
+
+struct BgCheckMsg {
+    email: String,
+    result: Result<Vec<(String, String)>, String>,
+}
+
+fn extract_mail_digests(emails: &[StoredEmail]) -> Vec<(String, String)> {
+    emails
+        .iter()
+        .map(|mail| {
+            let msg_id = match mail.uid {
+                Some(u) => format!("uid:{u}"),
+                None => format!("seq:{}", mail.uid_or_seq),
+            };
+            let subj = if mail.parsed.subject.trim().is_empty() {
+                "(Sans objet)".to_string()
+            } else {
+                mail.parsed.subject.clone()
+            };
+            (msg_id, subj)
+        })
+        .collect()
+}
+
+fn register_known_mails(
+    seen_accounts: &mut HashSet<String>,
+    known_mail_keys: &mut HashSet<String>,
+    account_email: &str,
+    digests: &[(String, String)],
+) -> Vec<String> {
+    let acc_key = account_email.trim().to_ascii_lowercase();
+    let had_seen_account = !seen_accounts.insert(acc_key.clone());
+    let sample_items: Vec<(&str, &str)> = digests
+        .iter()
+        .take(5)
+        .map(|(id, subj)| (id.as_str(), subj.as_str()))
+        .collect();
+    let last_id = digests.last().map(|(id, _)| id.as_str()).unwrap_or("<none>");
+
+    let mut new_subjects = Vec::new();
+    let mut inserted_keys = Vec::new();
+    for (msg_id, subj) in digests {
+        let full_key = format!("{acc_key}:{msg_id}");
+        if known_mail_keys.insert(full_key.clone()) {
+            inserted_keys.push(full_key);
+            if had_seen_account {
+                new_subjects.push(subj.clone());
+            }
+        }
+    }
+    eprintln!(
+        "[MAIL_KEYS] compte={acc_key} had_seen_account={had_seen_account} digests={} known_total={} insérées={} notif_count={} first5={:?} last={last_id} new_keys={:?}",
+        digests.len(),
+        known_mail_keys.len(),
+        inserted_keys.len(),
+        new_subjects.len(),
+        sample_items,
+        inserted_keys,
+    );
+    new_subjects
+}
+
+fn dbus_escape_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push(b as char);
+        } else {
+            out.push('_');
+            out.push_str(&format!("{b:02x}"));
+        }
+    }
+    out
+}
+
+fn parse_ubuntu_touch_app_id(app_id: &str) -> Option<(String, String)> {
+    let mut parts = app_id.trim().split('_');
+    let pkg = parts.next()?.trim();
+    let hook = parts.next()?.trim();
+    if pkg.is_empty() || hook.is_empty() {
+        return None;
+    }
+    Some((pkg.to_string(), hook.to_string()))
+}
+
+fn sanitize_notif_text(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\r' && c != '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn gvariant_str(s: &str) -> String {
+    serde_json::to_string(&sanitize_notif_text(s)).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn send_postal_notification_dbus(title: &str, detail: &str) -> bool {
+    let Ok(app_id) = std::env::var("APP_ID") else {
+        eprintln!("[NOTIF][POSTAL] APP_ID absent de l'environnement");
+        return false;
+    };
+    let Some((pkg, hook)) = parse_ubuntu_touch_app_id(&app_id) else {
+        eprintln!("[NOTIF][ERREUR] APP_ID invalide pour Postal : {app_id:?}");
+        return false;
+    };
+
+    let full_app = format!("{pkg}_{hook}");
+    let escaped_pkg = dbus_escape_path_segment(&pkg);
+    let action = format!("appid://{pkg}/{hook}/current-user-version");
+    let payload = serde_json::json!({
+        "notification": {
+            "card": {
+                "summary": sanitize_notif_text(title),
+                "body": sanitize_notif_text(detail),
+                "popup": true,
+                "persist": true,
+                "actions": [action],
+            },
+            "sound": true,
+            "vibrate": true,
+        }
+    })
+    .to_string();
+
+    let Ok(conn) = zbus::blocking::Connection::session() else {
+        eprintln!("[NOTIF][ERREUR] connexion D-Bus session impossible");
+        return false;
+    };
+
+    for (dest, prefix) in [
+        ("com.lomiri.Postal", "/com/lomiri/Postal"),
+        ("com.ubuntu.Postal", "/com/ubuntu/Postal"),
+    ] {
+        let path = format!("{prefix}/{escaped_pkg}");
+        eprintln!(
+            "[NOTIF][POSTAL] appel dest={dest} path={path} app_id={app_id:?} full_app={full_app:?}"
+        );
+        match conn.call_method(
+            Some(dest),
+            path.as_str(),
+            Some(dest),
+            "Post",
+            &(&full_app, &payload),
+        ) {
+            Ok(_) => {
+                eprintln!("[NOTIF] {dest} ok (D-Bus direct)");
+                return true;
+            }
+            Err(err) => {
+                eprintln!("[NOTIF][ERREUR] {dest} D-Bus : {err}");
+            }
+        }
+    }
+    false
+}
+
+fn card() -> Frame {
+    Frame::new()
+        .fill(pal::SURFACE)
+        .stroke(Stroke::new(1.0, pal::HAIRLINE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(14))
+}
+
+fn avatar(ui: &mut egui::Ui, name: &str, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let initial = name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let hash = name
+        .bytes()
+        .fold(5381u32, |h, b| h.wrapping_mul(33) ^ u32::from(b));
+    const PALETTE: [(u8, u8, u8); 7] = [
+        (94, 129, 244),
+        (52, 168, 132),
+        (222, 129, 64),
+        (171, 99, 214),
+        (220, 90, 120),
+        (60, 160, 200),
+        (170, 160, 60),
+    ];
+    let (r, g, b) = PALETTE[(hash as usize) % PALETTE.len()];
+    let lighten = |v: u8| ((u16::from(v) + 255) / 2) as u8;
+    ui.painter().circle_filled(
+        rect.center(),
+        size / 2.0,
+        Color32::from_rgba_unmultiplied(r, g, b, 44),
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        initial,
+        egui::FontId::proportional(size * 0.42),
+        Color32::from_rgb(lighten(r), lighten(g), lighten(b)),
+    );
+}
+
+fn decode_image_to_rgba(bytes: &[u8]) -> Result<([usize; 2], Vec<u8>), String> {
+    let mut img = image::load_from_memory(bytes)
+        .map_err(|e| format!("Décodage image impossible : {e}"))?;
+    const MAX_SIDE: u32 = 4096;
+    if img.width() > MAX_SIDE || img.height() > MAX_SIDE {
+        img = img.thumbnail(MAX_SIDE, MAX_SIDE);
+    }
+    let resolution = [img.width() as usize, img.height() as usize];
+    let rgba = img.to_rgba8();
+    let pixels = rgba.as_flat_samples().as_slice().to_vec();
+    Ok((resolution, pixels))
+}
+
+fn human_size(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b < KB {
+        format!("{bytes} o")
+    } else if b < KB * KB {
+        format!("{:.1} Ko", b / KB)
+    } else {
+        format!("{:.1} Mo", b / (KB * KB))
+    }
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_start_matches('.').trim().to_string();
+    let cleaned: String = cleaned.chars().take(150).collect();
+    if cleaned.is_empty() {
+        "piece_jointe".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn unique_path(dir: &Path, filename: &str) -> PathBuf {
+    let first = dir.join(filename);
+    if !first.exists() {
+        return first;
+    }
+    let p = Path::new(filename);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("fichier");
+    let ext = p.extension().and_then(|s| s.to_str());
+    for i in 1..10_000 {
+        let candidate = match ext {
+            Some(e) => format!("{stem} ({i}).{e}"),
+            None => format!("{stem} ({i})"),
+        };
+        let path = dir.join(candidate);
+        if !path.exists() {
+            return path;
+        }
+    }
+    first
+}
+
+fn sender_name(from: &str) -> String {
+    let from = from.trim();
+    if let Some(pos) = from.find('<') {
+        let name = from[..pos].trim().trim_matches('"').trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+        let inner = from[pos + 1..].trim_end_matches('>').trim();
+        if !inner.is_empty() {
+            return inner.to_string();
+        }
+    }
+    from.to_string()
+}
+
+fn short_date(date: &str) -> String {
+    let b = date.as_bytes();
+    if b.len() >= 16
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && (b[10] == b'T' || b[10] == b' ')
+        && b[13] == b':'
+    {
+        format!("{}/{} {}", &date[8..10], &date[5..7], &date[11..16])
+    } else {
+        date.to_string()
+    }
+}
+
+fn long_date(date: &str) -> String {
+    let b = date.as_bytes();
+    if b.len() >= 16
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && (b[10] == b'T' || b[10] == b' ')
+        && b[13] == b':'
+    {
+        format!(
+            "{}/{}/{} {}",
+            &date[8..10],
+            &date[5..7],
+            &date[0..4],
+            &date[11..16]
+        )
+    } else {
+        date.to_string()
+    }
+}
+
+fn attachment_dirs(is_image: bool) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    if let Some(d) = std::env::var_os("MAIL_RUST_SAVE_DIR") {
+        v.push(PathBuf::from(d));
+    }
+    if let Some(d) = dirs::download_dir() {
+        v.push(d);
+    }
+    if is_image {
+        v.extend(dirs::picture_dir());
+        v.extend(dirs::document_dir());
+    } else {
+        v.extend(dirs::document_dir());
+        v.extend(dirs::picture_dir());
+    }
+    if let Ok(app_id) = std::env::var("APP_ID") {
+        let package = app_id.split('_').next().unwrap_or("").trim().to_string();
+        if !package.is_empty() {
+            if let Some(base) = dirs::data_dir() {
+                v.push(base.join(&package).join("Téléchargements"));
+            }
+        }
+    }
+    if let Some(base) = dirs::data_dir() {
+        v.push(base.join("proton_rust").join("Téléchargements"));
+    }
+    if let Some(h) = dirs::home_dir() {
+        v.push(h);
+    }
+    v.push(std::env::temp_dir());
+
+    let mut unique: Vec<PathBuf> = Vec::new();
+    for d in v {
+        if !unique.contains(&d) {
+            unique.push(d);
+        }
+    }
+    unique
+}
+
+fn write_attachment_in(
+    candidates: &[PathBuf],
+    filename: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let name = sanitize_filename(filename);
+    let mut failures: Vec<String> = Vec::new();
+    for dir in candidates {
+        if let Err(e) = fs::create_dir_all(dir) {
+            failures.push(format!("{} : {e}", dir.display()));
+            continue;
+        }
+        let path = unique_path(dir, &name);
+        match fs::write(&path, bytes) {
+            Ok(()) => return Ok(path),
+            Err(e) => failures.push(format!("{} : {e}", path.display())),
+        }
+    }
+    Err(format!(
+        "Impossible d'enregistrer « {name} ». Essais : {}",
+        failures.join(" | ")
+    ))
+}
+
+fn wants_fullscreen(lomiri: bool, forced: Option<&str>) -> bool {
+    match forced.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "oui") => true,
+        Some("0" | "false" | "non") => false,
+        _ => lomiri,
+    }
+}
+
+fn preview_of(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    for c in text.chars() {
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        if c.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(c);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn blocks_text_len(blocks: &[Block]) -> usize {
+    let mut len = 0usize;
+    for block in blocks {
+        match block {
+            Block::Paragraph { spans, .. } => {
+                for span in spans {
+                    if let Span::Text { text, .. } = span {
+                        len += text.chars().filter(|c| !c.is_whitespace()).count();
+                    }
+                }
+            }
+            Block::Columns(cols) => {
+                for col in cols {
+                    len += blocks_text_len(&col.blocks);
+                }
+            }
+            Block::Rule => {}
+        }
+    }
+    len
+}
+
+fn blocks_has_image(blocks: &[Block]) -> bool {
+    for block in blocks {
+        match block {
+            Block::Paragraph { spans, .. } => {
+                if spans.iter().any(|s| matches!(s, Span::Image { .. })) {
+                    return true;
+                }
+            }
+            Block::Columns(cols) => {
+                if cols.iter().any(|c| blocks_has_image(&c.blocks)) {
+                    return true;
+                }
+            }
+            Block::Rule => {}
+        }
+    }
+    false
+}
+
+fn is_single_link_paragraph(spans: &[Span]) -> bool {
+    let mut link_seen: Option<&str> = None;
+    let mut has_text = false;
+    for span in spans {
+        if let Span::Text { text, link, .. } = span {
+            if text.trim().is_empty() {
+                continue;
+            }
+            has_text = true;
+            match link.as_deref() {
+                Some(url) => match link_seen {
+                    None => link_seen = Some(url),
+                    Some(prev) if prev == url => {}
+                    Some(_) => return false,
+                },
+                None => return false,
+            }
+        }
+    }
+    has_text && link_seen.is_some()
+}
+
+fn card_link_paragraph_count(blocks: &[Block]) -> Option<usize> {
+    let mut count = 0usize;
+    for block in blocks {
+        match block {
+            Block::Paragraph { spans, bullet, .. } => {
+                if *bullet {
+                    return None;
+                }
+                let has_text = spans
+                    .iter()
+                    .any(|s| matches!(s, Span::Text { text, .. } if !text.trim().is_empty()));
+                if !has_text {
+                    continue;
+                }
+                if !is_single_link_paragraph(spans) {
+                    return None;
+                }
+                count += 1;
+            }
+            Block::Columns(inner) if inner.len() == 1 => {
+                count += card_link_paragraph_count(&inner[0].blocks)?;
+            }
+            Block::Columns(_) | Block::Rule => return None,
+        }
+    }
+    Some(count)
+}
+
+fn should_stack_columns(
+    n: usize,
+    usable: f32,
+    col_text_lens: &[usize],
+    col_has_imgs: &[bool],
+) -> bool {
+    if n <= 1 {
+        return false;
+    }
+    let avg_w = usable / (n as f32);
+    if avg_w < 56.0 {
+        return true;
+    }
+    let all_image_only = col_text_lens
+        .iter()
+        .zip(col_has_imgs.iter())
+        .all(|(&len, &has_img)| len == 0 && has_img);
+    if all_image_only {
+        return false;
+    }
+    let max_text = col_text_lens.iter().copied().max().unwrap_or(0);
+    let total_text: usize = col_text_lens.iter().sum();
+    if (max_text >= 20 || total_text >= 35) && avg_w < 220.0 {
+        return true;
+    }
+    if n == 2 && col_text_lens.len() == 2 && col_has_imgs.len() == 2 && avg_w < 220.0 {
+        let one_img_only = (col_text_lens[0] == 0 && col_has_imgs[0] && col_text_lens[1] > 0)
+            || (col_text_lens[1] == 0 && col_has_imgs[1] && col_text_lens[0] > 0);
+        if one_img_only {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_plain_card_link(total_text: &str, heading: u8, any_bold: bool) -> bool {
+    let trimmed = total_text.trim();
+    let lower = trimmed.to_lowercase();
+    let is_raw_url = lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("www.")
+        || lower.starts_with("mailto:");
+    let is_action = lower.contains("désinscri")
+        || lower.contains("désabonn")
+        || lower.contains("unsubscribe")
+        || lower.contains("cliquez ici")
+        || lower.contains("click here");
+    !is_raw_url && !is_action && (heading > 0 || any_bold || trimmed.chars().count() >= 25)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> (&str, bool) {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => (&s[..idx], true),
+        None => (s, false),
+    }
+}
+
+struct ImageViewState {
+    name: String,
+    texture: egui::TextureHandle,
+    bytes: Option<Arc<Vec<u8>>>,
+    mime_type: String,
+    zoom: f32,
+}
+
+struct PdfJobResult {
+    generation: u64,
+    page: usize,
+    pixel_width: u32,
+    result: Result<pdfview::RenderedPage, String>,
+}
+
+struct PdfViewState {
+    name: String,
+    bytes: Arc<Vec<u8>>,
+    sizes: Vec<(f32, f32)>,
+    truncated: bool,
+    textures: Vec<Option<(egui::TextureHandle, u32)>>,
+    pending: Vec<Option<u32>>,
+    errors: Vec<Option<String>>,
+    zoom: f32,
+    generation: u64,
+}
+
+#[derive(Default, Clone)]
+struct ComposeDraft {
+    to: String,
+    subject: String,
+    body: String,
+    in_reply_to: Option<String>,
+    references: Option<String>,
+    attachments: Vec<OutgoingAttachment>,
+}
+
+struct DeleteMsg {
+    uid: u32,
+    account: String,
+    result: Result<DeleteOutcome, String>,
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Back,
+    Trash,
+    Reply,
+    Compose,
+    Refresh,
+    More,
+}
+
+fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool) -> egui::Response {
+    let size = egui::vec2(44.0, 44.0);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+
+    if ui.is_rect_visible(rect) {
+        let c = rect.center();
+        let painter = ui.painter();
+
+        if enabled && resp.is_pointer_button_down_on() {
+            painter.circle_filled(c, 20.0, Color32::from_white_alpha(30));
+        } else if enabled && resp.hovered() {
+            painter.circle_filled(c, 20.0, Color32::from_white_alpha(14));
+        }
+
+        let color = if !enabled {
+            Color32::from_rgb(72, 78, 94)
+        } else if matches!(icon, Icon::Trash) {
+            pal::DANGER
+        } else {
+            Color32::from_rgb(206, 212, 226)
+        };
+        let stroke = Stroke::new(1.7, color);
+        let thin = Stroke::new(1.4, color);
+        let pt = |x: f32, y: f32| egui::pos2(c.x + x, c.y + y);
+
+        match icon {
+            Icon::Back => {
+                painter.line_segment([pt(-8.0, 0.0), pt(9.0, 0.0)], stroke);
+                painter.add(egui::Shape::line(
+                    vec![pt(-2.0, -6.5), pt(-8.5, 0.0), pt(-2.0, 6.5)],
+                    stroke,
+                ));
+            }
+            Icon::Trash => {
+                painter.line_segment([pt(-9.0, -5.5), pt(9.0, -5.5)], stroke);
+                painter.add(egui::Shape::line(
+                    vec![
+                        pt(-3.6, -5.5),
+                        pt(-3.6, -8.0),
+                        pt(-2.6, -9.2),
+                        pt(2.6, -9.2),
+                        pt(3.6, -8.0),
+                        pt(3.6, -5.5),
+                    ],
+                    stroke,
+                ));
+                painter.add(egui::Shape::line(
+                    vec![
+                        pt(-6.6, -2.6),
+                        pt(-5.9, 7.6),
+                        pt(-5.2, 9.2),
+                        pt(-3.8, 9.9),
+                        pt(3.8, 9.9),
+                        pt(5.2, 9.2),
+                        pt(5.9, 7.6),
+                        pt(6.6, -2.6),
+                    ],
+                    stroke,
+                ));
+                painter.line_segment([pt(-2.4, 0.2), pt(-2.4, 6.6)], thin);
+                painter.line_segment([pt(2.4, 0.2), pt(2.4, 6.6)], thin);
+            }
+            Icon::Reply => {
+                painter.add(egui::Shape::line(
+                    vec![pt(-2.5, -7.0), pt(-9.5, -0.5), pt(-2.5, 6.0)],
+                    stroke,
+                ));
+                let mut shaft = vec![pt(-9.0, -0.5), pt(1.0, -0.5)];
+                let (s0, c0, e0) = ((1.0f32, -0.5f32), (9.5f32, -0.5f32), (9.5f32, 8.5f32));
+                for i in 1..=8 {
+                    let t = i as f32 / 8.0;
+                    let u = 1.0 - t;
+                    shaft.push(pt(
+                        u * u * s0.0 + 2.0 * u * t * c0.0 + t * t * e0.0,
+                        u * u * s0.1 + 2.0 * u * t * c0.1 + t * t * e0.1,
+                    ));
+                }
+                painter.add(egui::Shape::line(shaft, stroke));
+            }
+            Icon::Compose => {
+                painter.add(egui::Shape::line(
+                    vec![
+                        pt(-1.5, -8.5),
+                        pt(-7.0, -8.5),
+                        pt(-9.0, -6.5),
+                        pt(-9.0, 7.0),
+                        pt(-7.0, 9.0),
+                        pt(6.5, 9.0),
+                        pt(8.5, 7.0),
+                        pt(8.5, 1.5),
+                    ],
+                    thin,
+                ));
+                painter.add(egui::Shape::closed_line(
+                    vec![pt(-1.5, 3.5), pt(7.5, -5.5), pt(10.0, -3.0), pt(1.0, 6.0)],
+                    stroke,
+                ));
+                painter.line_segment([pt(-1.5, 3.5), pt(-2.5, 6.8)], thin);
+                painter.line_segment([pt(-2.5, 6.8), pt(1.0, 6.0)], thin);
+            }
+            Icon::Refresh => {
+                let r = 8.0f32;
+                let (a0, a1) = (-30.0f32.to_radians(), 250.0f32.to_radians());
+                let n = 22;
+                let arc: Vec<egui::Pos2> = (0..=n)
+                    .map(|i| {
+                        let th = a0 + (a1 - a0) * i as f32 / n as f32;
+                        pt(r * th.cos(), r * th.sin())
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(arc, stroke));
+                let end = (r * a1.cos(), r * a1.sin());
+                let tangent = (-a1.sin(), a1.cos());
+                let rot = |v: (f32, f32), deg: f32| {
+                    let t = deg.to_radians();
+                    (v.0 * t.cos() - v.1 * t.sin(), v.0 * t.sin() + v.1 * t.cos())
+                };
+                for deg in [150.0f32, -150.0] {
+                    let h = rot(tangent, deg);
+                    painter.line_segment(
+                        [pt(end.0, end.1), pt(end.0 + h.0 * 5.5, end.1 + h.1 * 5.5)],
+                        stroke,
+                    );
+                }
+            }
+            Icon::More => {
+                for dx in [-6.5f32, 0.0, 6.5] {
+                    painter.circle_filled(pt(dx, 0.0), 1.9, color);
+                }
+            }
+        }
+    }
+    resp
+}
+
+struct AttachmentEntry {
+    att: MailAttachment,
+    texture: Option<LoadedTexture>,
+    preview_note: Option<String>,
+    inline_used: bool,
+}
+
+#[derive(Default)]
+struct OpenedMessage {
+    attachments: Vec<AttachmentEntry>,
+    blocks: Vec<Block>,
+    cid_index: HashMap<String, usize>,
+    data_textures: HashMap<String, LoadedTexture>,
+    remote_urls: Vec<String>,
+}
+
+fn load_texture_from_bytes(
+    ctx: &egui::Context,
+    name: String,
+    label: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<LoadedTexture, String> {
+    let (res, rgba) = decode_image_to_rgba(bytes)?;
+    let color_img = egui::ColorImage::from_rgba_unmultiplied(res, &rgba);
+    let handle = ctx.load_texture(name, color_img, egui::TextureOptions::LINEAR);
+    Ok(LoadedTexture {
+        label: label.to_string(),
+        info: format!("{mime} · {}x{} px", res[0], res[1]),
+        handle,
+    })
+}
+
+impl OpenedMessage {
+    fn build(ctx: &egui::Context, prefix: &str, raw: &[u8]) -> Self {
+        let content = extract_message_content(raw);
+        let blocks = message_blocks(raw);
+
+        let srcs: Vec<String> = collect_image_srcs(&blocks);
+        let referenced: HashSet<String> = srcs.iter().map(|s| s.to_ascii_lowercase()).collect();
+
+        let mut attachments = Vec::new();
+        let mut cid_index = HashMap::new();
+        for (idx, att) in content.attachments.into_iter().enumerate() {
+            let (texture, preview_note) = if att.mime_type.starts_with("image/") {
+                match load_texture_from_bytes(
+                    ctx,
+                    format!("{prefix}_att_{idx}"),
+                    &att.filename,
+                    &att.mime_type,
+                    &att.bytes,
+                ) {
+                    Ok(t) => (Some(t), None),
+                    Err(err) => (None, Some(format!("Aperçu indisponible ({err})"))),
+                }
+            } else {
+                (None, None)
+            };
+
+            let mut inline_used = false;
+            if let Some(cid) = &att.content_id {
+                let key = format!("cid:{}", cid.to_ascii_lowercase());
+                if referenced.contains(&key) {
+                    inline_used = true;
+                }
+                cid_index.insert(key, idx);
+            }
+            attachments.push(AttachmentEntry {
+                att,
+                texture,
+                preview_note,
+                inline_used,
+            });
+        }
+
+        let mut data_textures = HashMap::new();
+        let mut remote_urls: Vec<String> = Vec::new();
+        for (i, src) in srcs.iter().enumerate() {
+            let lower = src.to_ascii_lowercase();
+            if lower.starts_with("data:image/") {
+                if data_textures.contains_key(src) {
+                    continue;
+                }
+                if let Some(bytes) = decode_data_uri_image(src) {
+                    if let Ok(t) = load_texture_from_bytes(
+                        ctx,
+                        format!("{prefix}_data_{i}"),
+                        "image intégrée",
+                        "image",
+                        &bytes,
+                    ) {
+                        data_textures.insert(src.clone(), t);
+                    }
+                }
+            } else if (lower.starts_with("http://") || lower.starts_with("https://"))
+                && remote_urls.len() < 40
+                && !remote_urls.contains(src)
+            {
+                remote_urls.push(src.clone());
+            }
+        }
+
+        Self {
+            attachments,
+            blocks,
+            cid_index,
+            data_textures,
+            remote_urls,
+        }
+    }
+}
+
+struct MailInspectorApp {
+    page: Page,
+    inbox: Vec<Arc<StoredEmail>>,
+    inbox_account: Option<String>,
+    all_accounts_mode: bool,
+    /// Compte d'origine associé à chaque message (clé : `"{uid_or_seq}:{subject}"` ou index).
+    mail_account_map: HashMap<usize, String>,
+    selected_mail: usize,
+    confirm_delete: bool,
+    is_deleting: bool,
+    delete_rx: Option<Receiver<DeleteMsg>>,
+    compose: ComposeDraft,
+    compose_return: Page,
+    pdf: Option<PdfViewState>,
+    pdf_return: Page,
+    image_view: Option<ImageViewState>,
+    image_return: Page,
+    pdf_generation: u64,
+    pdf_tx: Sender<PdfJobResult>,
+    pdf_rx: Receiver<PdfJobResult>,
+    status_shown: String,
+    status_changed: Instant,
+    compose_is_reply: bool,
+    attach_path_input: String,
+    compose_error: Option<String>,
+    is_sending: bool,
+    send_rx: Option<Receiver<Result<(), String>>>,
+    show_raw_in_inbox: bool,
+    sync_rx: Option<Receiver<SyncMessage>>,
+    is_syncing: bool,
+    last_sync_error: Option<String>,
+    last_sync_warning: Option<String>,
+    html_view_counter: u32,
+
+    inbox_images_dirty: bool,
+    inbox_view: OpenedMessage,
+
+    inspector_raw_bytes: Vec<u8>,
+    inspector_images_dirty: bool,
+    inspector_view: OpenedMessage,
+
+    auto_load_remote_images: bool,
+    ui_scale_user: f32,
+    poll_interval_secs: u64,
+    last_auto_check: Instant,
+    known_mail_keys: HashSet<String>,
+    seen_accounts: HashSet<String>,
+    bg_check_rx: Option<Receiver<BgCheckMsg>>,
+    is_bg_checking: bool,
+    toast_message: Option<(String, Instant)>,
+    auto_zoom: f32,
+    vk_mode: VkMode,
+    vk_layer: vkeyboard::Layer,
+    vk_visible: bool,
+    vk_target: Option<egui::Id>,
+    vk_pending: Vec<egui::Event>,
+    vk_focus_hold: u8,
+    vk_hide_countdown: u8,
+    vk_rect: egui::Rect,
+    touch_seen: bool,
+    remote_tx: Sender<RemoteImgMsg>,
+    remote_rx: Receiver<RemoteImgMsg>,
+    remote_textures: HashMap<String, LoadedTexture>,
+    loading_remote_urls: HashSet<String>,
+    failed_remote_urls: HashMap<String, String>,
+
+    raw_input: String,
+    parsed: ParsedEmail,
+    accounts: Vec<AccountConfig>,
+    selected_account: usize,
+    draft: AccountConfig,
+    show_password: bool,
+    status: String,
+    is_error: bool,
+}
+
+impl Default for MailInspectorApp {
+    fn default() -> Self {
+        let sample = "From: Alice <alice@example.com>\r\n\
+To: Bob <bob@example.com>\r\n\
+Date: Wed, 16 Dec 2026 22:00:00 +0100\r\n\
+Subject: =?UTF-8?B?VGVzdCDwn5iE?= =?UTF-8?Q?caf=C3=A9_ok?=\r\n\r\n\
+Bonjour Bob,\nTest d'interface graphique en Rust sur Linux.\n"
+            .to_string();
+
+        let sample_bytes = sample.as_bytes().to_vec();
+        let parsed = inspect_email(&sample_bytes);
+        let demo_mail = Arc::new(StoredEmail {
+            uid_or_seq: "Démo".to_string(),
+            uid: None,
+            uid_validity: None,
+            raw_bytes: sample_bytes.clone(),
+            raw_text: sample.clone(),
+            parsed: parsed.clone(),
+        });
+
+        let _ = fs::remove_dir_all(std::env::temp_dir().join("proton_rust_view"));
+
+        let mut accounts: Vec<AccountConfig> = Vec::new();
+        let mut selected_account = 0usize;
+        let mut auto_load_remote_images = true;
+        let mut ui_scale_user = 1.0f32;
+        let mut poll_interval_secs = 300u64;
+        let poll_cfg_path = config_path().with_file_name("auto_check.json");
+        if let Ok(raw_cfg) = fs::read_to_string(&poll_cfg_path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw_cfg) {
+                if let Some(secs) = v.get("poll_interval_secs").and_then(|x| x.as_u64()) {
+                    poll_interval_secs = secs;
+                }
+            }
+        }
+        let mut status = "Ajoute un compte dans l'onglet Comptes".to_string();
+        let mut is_error = false;
+
+        match load_config() {
+            Ok(Some(saved)) => {
+                auto_load_remote_images = saved.auto_load_remote_images;
+                if saved.ui_scale.is_finite() && saved.ui_scale > 0.0 {
+                    ui_scale_user = saved.ui_scale.clamp(0.5, 3.0);
+                }
+                let before = saved.accounts.len();
+                accounts = saved
+                    .accounts
+                    .into_iter()
+                    .filter(|a| !is_proton_entry(a))
+                    .collect();
+                let removed = before - accounts.len();
+
+                if let Some(sel_email) = saved.selected_email {
+                    if let Some(idx) = accounts
+                        .iter()
+                        .position(|a| a.email.eq_ignore_ascii_case(&sel_email))
+                    {
+                        selected_account = idx;
+                    }
+                }
+
+                if removed > 0 {
+                    let cleaned = SavedConfig {
+                        selected_email: accounts.get(selected_account).map(|a| a.email.clone()),
+                        auto_load_remote_images,
+                        ui_scale: ui_scale_user,
+                        accounts: accounts.clone(),
+                    };
+                    let _ = save_config(&cleaned);
+                    eprintln!("[CONFIG] {removed} compte(s) Proton supprimé(s) de accounts.json.");
+                }
+
+                if accounts.is_empty() {
+                    status = if removed > 0 {
+                        "Compte Proton retiré — configure Gmail, GMX ou LaPoste.net".to_string()
+                    } else {
+                        "Ajoute un compte dans l'onglet Comptes".to_string()
+                    };
+                } else {
+                    status = format!("{} compte(s) chargé(s)", accounts.len());
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("[CONFIG][ERREUR] {err}");
+                status = err;
+                is_error = true;
+            }
+        }
+
+        let draft = accounts
+            .get(selected_account)
+            .cloned()
+            .unwrap_or_else(|| AccountConfig::from_preset(ProviderPreset::Gmail));
+
+        let (remote_tx, remote_rx) = mpsc::channel();
+        let (pdf_tx, pdf_rx) = mpsc::channel::<PdfJobResult>();
+        let accounts_empty = accounts.is_empty();
+        let _ = &demo_mail;
+
+        Self {
+            page: if accounts_empty {
+                Page::Accounts
+            } else {
+                Page::Inbox
+            },
+            inbox: Vec::new(),
+            inbox_account: None,
+            all_accounts_mode: false,
+            mail_account_map: HashMap::new(),
+            confirm_delete: false,
+            is_deleting: false,
+            delete_rx: None,
+            compose: ComposeDraft::default(),
+            compose_return: Page::Inbox,
+            pdf: None,
+            pdf_return: Page::Message,
+            image_view: None,
+            image_return: Page::Message,
+            pdf_generation: 0,
+            pdf_tx,
+            pdf_rx,
+            status_shown: String::new(),
+            status_changed: Instant::now(),
+            compose_is_reply: false,
+            attach_path_input: String::new(),
+            compose_error: None,
+            is_sending: false,
+            send_rx: None,
+            selected_mail: 0,
+            show_raw_in_inbox: false,
+            sync_rx: None,
+            is_syncing: false,
+            last_sync_error: None,
+            last_sync_warning: None,
+            html_view_counter: 0,
+            inbox_images_dirty: true,
+            inbox_view: OpenedMessage::default(),
+            inspector_raw_bytes: sample_bytes,
+            inspector_images_dirty: true,
+            inspector_view: OpenedMessage::default(),
+            auto_load_remote_images,
+            ui_scale_user,
+            poll_interval_secs,
+            last_auto_check: Instant::now(),
+            known_mail_keys: HashSet::new(),
+            seen_accounts: HashSet::new(),
+            bg_check_rx: None,
+            is_bg_checking: false,
+            toast_message: None,
+            auto_zoom: 1.0,
+            vk_mode: default_vk_mode(
+                std::env::var("XDG_CURRENT_DESKTOP")
+                    .ok()
+                    .or_else(|| std::env::var("XDG_SESSION_DESKTOP").ok())
+                    .as_deref(),
+            ),
+            vk_layer: vkeyboard::Layer::Lower,
+            vk_visible: false,
+            vk_target: None,
+            vk_pending: Vec::new(),
+            vk_focus_hold: 0,
+            vk_hide_countdown: 0,
+            vk_rect: egui::Rect::NOTHING,
+            touch_seen: false,
+            remote_tx,
+            remote_rx,
+            remote_textures: HashMap::new(),
+            loading_remote_urls: HashSet::new(),
+            failed_remote_urls: HashMap::new(),
+            raw_input: sample,
+            parsed,
+            accounts,
+            selected_account,
+            draft,
+            show_password: false,
+            status,
+            is_error,
+        }
+    }
+}
+
+impl MailInspectorApp {
+    fn update_zoom(&mut self, ctx: &egui::Context) {
+        let native = ctx
+            .input(|i| i.viewport().native_pixels_per_point)
+            .unwrap_or_else(|| ctx.pixels_per_point());
+        let size = ctx.content_rect().size();
+        let ppp = ctx.pixels_per_point();
+        let (pw, ph) = (size.x * ppp, size.y * ppp);
+        let lomiri = std::env::var_os("GRID_UNIT_PX").is_some();
+
+        let mut auto = auto_zoom_for(pw, ph, native, lomiri);
+        if let Some(z) = std::env::var("MAIL_RUST_ZOOM")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|z| z.is_finite() && *z > 0.2 && *z < 8.0)
+        {
+            auto = z;
+        }
+        if (auto - self.auto_zoom).abs() > 0.01 {
+            self.auto_zoom = auto;
+        }
+        let target = (self.auto_zoom * self.ui_scale_user).clamp(0.5, 6.0);
+        if (ctx.zoom_factor() - target).abs() > 0.001 {
+            ctx.set_zoom_factor(target);
+        }
+    }
+
+    fn vk_enabled(&self) -> bool {
+        match self.vk_mode {
+            VkMode::Always => true,
+            VkMode::Never => false,
+            VkMode::Auto => self.touch_seen || self.auto_zoom > 1.01,
+        }
+    }
+
+    fn vk_begin_frame(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))) {
+            self.touch_seen = true;
+        }
+
+        if !self.vk_pending.is_empty() {
+            let events = std::mem::take(&mut self.vk_pending);
+            ctx.input_mut(|i| i.events.extend(events));
+        }
+        if self.vk_focus_hold > 0 {
+            if let Some(id) = self.vk_target {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+            self.vk_focus_hold -= 1;
+            ctx.request_repaint();
+        }
+
+        if !self.vk_enabled() {
+            self.vk_visible = false;
+            return;
+        }
+
+        if ctx.egui_wants_keyboard_input() {
+            self.vk_visible = true;
+            self.vk_hide_countdown = 0;
+            self.vk_target = ctx.memory(|m| m.focused());
+        } else if self.vk_visible && self.vk_focus_hold == 0 {
+            let pressed = ctx.input(|i| {
+                if i.pointer.any_pressed() {
+                    i.pointer.interact_pos()
+                } else {
+                    None
+                }
+            });
+            if let Some(p) = pressed {
+                if !self.vk_rect.contains(p) {
+                    self.vk_hide_countdown = 4;
+                }
+            }
+            if self.vk_hide_countdown > 0 {
+                self.vk_hide_countdown -= 1;
+                if self.vk_hide_countdown == 0 {
+                    self.vk_visible = false;
+                }
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn vk_handle(&mut self, ctx: &egui::Context, action: vkeyboard::KeyAction) {
+        if action == vkeyboard::KeyAction::Hide {
+            self.vk_visible = false;
+            if let Some(id) = self.vk_target.take() {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            return;
+        }
+        self.vk_pending.extend(vkeyboard::events_for(&action));
+        self.vk_layer = vkeyboard::next_layer(self.vk_layer, &action);
+        self.vk_focus_hold = 3;
+        ctx.request_repaint();
+    }
+
+    fn apply_theme(&self, ctx: &egui::Context) {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = pal::BG;
+        visuals.window_fill = pal::SURFACE;
+        visuals.window_stroke = Stroke::new(1.0, pal::HAIRLINE);
+        visuals.extreme_bg_color = Color32::from_rgb(11, 13, 18);
+        visuals.faint_bg_color = pal::SURFACE;
+        visuals.override_text_color = None;
+
+        let r = CornerRadius::same(8);
+        visuals.widgets.noninteractive.bg_fill = pal::SURFACE;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal::HAIRLINE);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal::TEXT);
+
+        visuals.widgets.inactive.bg_fill = pal::SURFACE_HI;
+        visuals.widgets.inactive.weak_bg_fill = pal::SURFACE_HI;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, pal::HAIRLINE);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, pal::TEXT);
+        visuals.widgets.inactive.corner_radius = r;
+
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(40, 45, 59);
+        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(40, 45, 59);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(58, 64, 82));
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, pal::TEXT);
+        visuals.widgets.hovered.corner_radius = r;
+
+        visuals.widgets.active.bg_fill = pal::ACCENT_BG;
+        visuals.widgets.active.weak_bg_fill = pal::ACCENT_BG;
+        visuals.widgets.active.bg_stroke = Stroke::NONE;
+        visuals.widgets.active.corner_radius = r;
+
+        visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(52, 96, 214, 110);
+        visuals.selection.stroke = Stroke::new(1.0, pal::ACCENT);
+        ctx.set_visuals(visuals);
+        ctx.all_styles_mut(|style| {
+            style.spacing.button_padding = egui::vec2(14.0, 8.0);
+            style.spacing.interact_size.y = 36.0;
+            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        });
+    }
+
+    fn persist_config(&mut self) -> bool {
+        let selected_email = self.accounts.get(self.selected_account).map(|a| a.email.clone());
+        let cfg = SavedConfig {
+            selected_email,
+            auto_load_remote_images: self.auto_load_remote_images,
+            ui_scale: self.ui_scale_user,
+            accounts: self.accounts.clone(),
+        };
+        match save_config(&cfg) {
+            Ok(_) => true,
+            Err(err) => {
+                eprintln!("[CONFIG][ERREUR] {err}");
+                self.status = err;
+                self.is_error = true;
+                false
+            }
+        }
+    }
+
+    fn export_accounts_config(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_file_name("utmail_comptes.json")
+            .add_filter("JSON", &["json"]);
+        if let Some(dir) = dirs::download_dir().or_else(dirs::document_dir) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.save_file() else {
+            return;
+        };
+
+        let cfg = SavedConfig {
+            selected_email: self
+                .accounts
+                .get(self.selected_account)
+                .map(|a| a.email.clone()),
+            auto_load_remote_images: self.auto_load_remote_images,
+            ui_scale: self.ui_scale_user,
+            accounts: self.accounts.clone(),
+        };
+        match serde_json::to_string_pretty(&cfg) {
+            Ok(json) => match fs::write(&path, json) {
+                Ok(()) => {
+                    self.status = format!("Configuration exportée : {}", path.display());
+                    self.is_error = false;
+                }
+                Err(err) => {
+                    self.status = format!("Échec écriture export : {err}");
+                    self.is_error = true;
+                }
+            },
+            Err(err) => {
+                self.status = format!("Échec sérialisation JSON : {err}");
+                self.is_error = true;
+            }
+        }
+    }
+
+    fn import_accounts_config(&mut self) {
+        let mut dialog = rfd::FileDialog::new().add_filter("JSON", &["json"]);
+        if let Some(dir) = dirs::download_dir().or_else(dirs::document_dir) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.pick_file() else {
+            return;
+        };
+
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(err) => {
+                self.status = format!("Lecture impossible ({}) : {err}", path.display());
+                self.is_error = true;
+                return;
+            }
+        };
+
+        let imported: SavedConfig = match serde_json::from_str(&raw) {
+            Ok(c) => c,
+            Err(err) => {
+                self.status = format!("JSON invalide : {err}");
+                self.is_error = true;
+                return;
+            }
+        };
+
+        let filtered: Vec<AccountConfig> = imported
+            .accounts
+            .into_iter()
+            .filter(|a| !is_proton_entry(a) && !a.email.trim().is_empty())
+            .collect();
+
+        if filtered.is_empty() {
+            self.status = "Aucun compte valide trouvé dans le fichier importé.".to_string();
+            self.is_error = true;
+            return;
+        }
+
+        for acc in filtered {
+            if let Some(pos) = self
+                .accounts
+                .iter()
+                .position(|existing| existing.email.eq_ignore_ascii_case(&acc.email))
+            {
+                self.accounts[pos] = acc;
+            } else {
+                self.accounts.push(acc);
+            }
+        }
+
+        if let Some(sel) = imported.selected_email {
+            if let Some(idx) = self
+                .accounts
+                .iter()
+                .position(|a| a.email.eq_ignore_ascii_case(&sel))
+            {
+                self.selected_account = idx;
+            }
+        }
+        self.selected_account = self
+            .selected_account
+            .min(self.accounts.len().saturating_sub(1));
+        self.draft = self.accounts[self.selected_account].clone();
+        self.auto_load_remote_images = imported.auto_load_remote_images;
+        if imported.ui_scale.is_finite() && imported.ui_scale > 0.0 {
+            self.ui_scale_user = imported.ui_scale.clamp(0.5, 3.0);
+        }
+
+        if self.persist_config() {
+            self.status = format!(
+                "{} compte(s) disponible(s) après import depuis {}",
+                self.accounts.len(),
+                path.display()
+            );
+            self.is_error = false;
+        }
+    }
+
+    fn save_poll_interval(&mut self) {
+        let path = config_path().with_file_name("auto_check.json");
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let body = serde_json::json!({ "poll_interval_secs": self.poll_interval_secs });
+        let _ = fs::write(path, body.to_string());
+    }
+
+    fn notify_new_mails(&mut self, subjects: &[String]) {
+        if subjects.is_empty() {
+            eprintln!("[NOTIF] ignorée : liste de sujets vide");
+            return;
+        }
+        eprintln!(
+            "[NOTIF] appel notify_new_mails avec {} sujet(s) : {:?}",
+            subjects.len(),
+            subjects
+        );
+        let title = if subjects.len() == 1 {
+            "Nouveau message".to_string()
+        } else {
+            format!("{} nouveaux messages", subjects.len())
+        };
+        let detail = if subjects.len() == 1 {
+            subjects[0].clone()
+        } else {
+            subjects.join(" • ")
+        };
+
+        thread::spawn(move || {
+            if send_postal_notification_dbus(&title, &detail) {
+                return;
+            }
+
+            let Ok(conn) = zbus::blocking::Connection::session() else {
+                eprintln!("[NOTIF][ERREUR] connexion D-Bus session impossible (freedesktop)");
+                return;
+            };
+            let actions: Vec<&str> = Vec::new();
+            let hints: std::collections::HashMap<&str, zbus::zvariant::Value<'_>> =
+                std::collections::HashMap::new();
+
+            match conn.call_method(
+                Some("org.freedesktop.Notifications"),
+                "/org/freedesktop/Notifications",
+                Some("org.freedesktop.Notifications"),
+                "Notify",
+                &(
+                    "UTmail",
+                    0u32,
+                    "",
+                    title.as_str(),
+                    detail.as_str(),
+                    actions,
+                    hints,
+                    5000i32,
+                ),
+            ) {
+                Ok(_) => {
+                    eprintln!("[NOTIF] freedesktop ok (D-Bus direct)");
+                }
+                Err(err) => {
+                    eprintln!("[NOTIF][ERREUR] freedesktop D-Bus : {err}");
+                }
+            }
+        });
+    }
+
+    fn queue_remote_image(&mut self, url: &str) {
+        if self.remote_textures.contains_key(url)
+            || self.loading_remote_urls.contains(url)
+            || self.failed_remote_urls.contains_key(url)
+        {
+            return;
+        }
+        let url_owned = url.to_string();
+        self.loading_remote_urls.insert(url_owned.clone());
+        let tx = self.remote_tx.clone();
+
+        thread::spawn(move || {
+            let outcome = (|| -> Result<([usize; 2], Vec<u8>), String> {
+                let bytes = proton_rust::download_remote_image(&url_owned)?;
+                decode_image_to_rgba(&bytes)
+            })();
+            let _ = tx.send((url_owned, outcome));
+        });
+    }
+
+    fn poll_remote_images(&mut self, ctx: &egui::Context) {
+        while let Ok((url, result)) = self.remote_rx.try_recv() {
+            self.loading_remote_urls.remove(&url);
+            match result {
+                Ok((res, rgba)) => {
+                    let color_img = egui::ColorImage::from_rgba_unmultiplied(res, &rgba);
+                    let handle = ctx.load_texture(
+                        format!("remote_{url}"),
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    let label = url
+                        .rsplit('/')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Image distante")
+                        .to_string();
+                    self.remote_textures.insert(
+                        url.clone(),
+                        LoadedTexture {
+                            label,
+                            info: format!("{}x{} px · Externe", res[0], res[1]),
+                            handle,
+                        },
+                    );
+                }
+                Err(err) => {
+                    eprintln!("[IMG][ERREUR] {url} -> {err}");
+                    self.failed_remote_urls.insert(url, err);
+                }
+            }
+        }
+        if !self.loading_remote_urls.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
+    fn ensure_images_loaded(&mut self, ctx: &egui::Context) {
+        if self.inbox_images_dirty {
+            self.inbox_images_dirty = false;
+            if let Some(mail) = self.inbox.get(self.selected_mail) {
+                self.inbox_view = OpenedMessage::build(ctx, "inbox", &mail.raw_bytes);
+                if self.auto_load_remote_images {
+                    let to_load = self.inbox_view.remote_urls.clone();
+                    for url in to_load {
+                        self.queue_remote_image(&url);
+                    }
+                }
+            } else {
+                self.inbox_view = OpenedMessage::default();
+            }
+        }
+
+        if self.inspector_images_dirty {
+            self.inspector_images_dirty = false;
+            self.inspector_view = OpenedMessage::build(ctx, "insp", &self.inspector_raw_bytes);
+            if self.auto_load_remote_images {
+                let to_load = self.inspector_view.remote_urls.clone();
+                for url in to_load {
+                    self.queue_remote_image(&url);
+                }
+            }
+        }
+    }
+
+    fn start_imap_sync(&mut self) {
+        if self.all_accounts_mode {
+            self.sync_all_accounts();
+            return;
+        }
+        if self.is_syncing {
+            return;
+        }
+        let Some(account) = self.accounts.get(self.selected_account).cloned() else {
+            let msg = "Aucun compte configuré. Ajoute Gmail, GMX ou LaPoste.net dans « Comptes »."
+                .to_string();
+            self.last_sync_error = Some(msg.clone());
+            self.status = msg;
+            self.is_error = true;
+            return;
+        };
+
+        if self.inbox_account.as_deref() != Some(account.email.as_str()) {
+            self.inbox.clear();
+            self.mail_account_map.clear();
+            self.selected_mail = 0;
+            self.inbox_images_dirty = true;
+        }
+        self.inbox_account = Some(account.email.clone());
+
+        self.last_sync_error = None;
+        self.last_sync_warning = None;
+        let (tx, rx) = mpsc::channel();
+        self.sync_rx = Some(rx);
+        self.is_syncing = true;
+        self.is_error = false;
+        self.status = format!(
+            "Connexion IMAP à {}:{}...",
+            account.imap_host, account.imap_port
+        );
+
+        thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fetch_inbox_messages(&account, 25, &|step| {
+                    let _ = progress_tx.send(SyncMessage::Progress(step));
+                })
+            }));
+            let result = match outcome {
+                Ok(r) => r,
+                Err(payload) => {
+                    let detail = payload
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "cause inconnue".to_string());
+                    Err(format!("Le thread de synchronisation a planté : {detail}"))
+                }
+            };
+            let _ = tx.send(SyncMessage::Done(result));
+        });
+    }
+
+    fn sync_all_accounts(&mut self) {
+        if self.accounts.is_empty() || self.is_syncing {
+            return;
+        }
+        self.all_accounts_mode = true;
+        self.inbox_account = None;
+        self.last_sync_error = None;
+        self.last_sync_warning = None;
+
+        let targets = self.accounts.clone();
+        let (tx, rx) = mpsc::channel();
+        self.sync_rx = Some(rx);
+        self.is_syncing = true;
+        self.is_error = false;
+        self.status = format!("Synchronisation globale ({} compte(s))...", targets.len());
+
+        thread::spawn(move || {
+            let mut merged: Vec<(String, StoredEmail)> = Vec::new();
+            let mut warnings: Vec<String> = Vec::new();
+
+            for acc in targets {
+                match fetch_inbox_messages(&acc, 15, &|_| {}) {
+                    Ok(res) => {
+                        warnings.extend(res.warnings);
+                        for mut m in res.emails {
+                            let tag = format!("[{}]", acc.email);
+                            if !m.parsed.subject.starts_with(&tag) {
+                                m.parsed.subject = format!("{tag} {}", m.parsed.subject);
+                            }
+                            merged.push((acc.email.clone(), m));
+                        }
+                    }
+                    Err(e) => warnings.push(format!("{} : {e}", acc.email)),
+                }
+            }
+
+            merged.sort_by(|(_, a), (_, b)| b.parsed.date.cmp(&a.parsed.date));
+
+            let emails: Vec<StoredEmail> = merged.iter().map(|(_, m)| m.clone()).collect();
+            let _ = tx.send(SyncMessage::Done(Ok(SyncResult { emails, warnings })));
+            let _ = merged;
+        });
+    }
+
+    fn finish_sync(&mut self, result: Result<imap_client::SyncResult, String>) {
+        self.is_syncing = false;
+        self.sync_rx = None;
+        match result {
+            Ok(res) => {
+                let count = res.emails.len();
+                self.mail_account_map.clear();
+
+                if self.all_accounts_mode {
+                    // En mode global, on détecte l'adresse du compte depuis l'objet préfixé `[email]`.
+                    let mut acc_digests: HashMap<String, Vec<(String, String)>> = HashMap::new();
+                    for (idx, m) in res.emails.iter().enumerate() {
+                        let owner = m
+                            .parsed
+                            .subject
+                            .strip_prefix('[')
+                            .and_then(|s| s.split_once(']'))
+                            .map(|(email, _)| email.to_string())
+                            .or_else(|| self.accounts.get(self.selected_account).map(|a| a.email.clone()))
+                            .unwrap_or_else(|| "default".to_string());
+                        self.mail_account_map.insert(idx, owner.clone());
+
+                        let msg_id = match m.uid {
+                            Some(u) => format!("uid:{u}"),
+                            None => format!("seq:{}", m.uid_or_seq),
+                        };
+                        let subj = if m.parsed.subject.trim().is_empty() {
+                            "(Sans objet)".to_string()
+                        } else {
+                            m.parsed.subject.clone()
+                        };
+                        acc_digests.entry(owner).or_default().push((msg_id, subj));
+                    }
+
+                    let mut notify_subjects = Vec::new();
+                    for (acc_email, digests) in acc_digests {
+                        let new_subjs = register_known_mails(
+                            &mut self.seen_accounts,
+                            &mut self.known_mail_keys,
+                            &acc_email,
+                            &digests,
+                        );
+                        notify_subjects.extend(new_subjs);
+                    }
+
+                    self.inbox = res.emails.into_iter().map(Arc::new).collect();
+                    self.selected_mail = 0;
+                    self.inbox_images_dirty = true;
+                    self.last_sync_error = None;
+                    self.last_sync_warning = if res.warnings.is_empty() {
+                        None
+                    } else {
+                        Some(res.warnings.join("\n"))
+                    };
+                    self.is_error = false;
+                    self.status = format!("{count} message(s) regroupé(s) (tous comptes)");
+                    self.notify_new_mails(&notify_subjects);
+                } else {
+                    let display_email = self
+                        .inbox_account
+                        .clone()
+                        .unwrap_or_else(|| "default".to_string());
+                    for idx in 0..count {
+                        self.mail_account_map.insert(idx, display_email.clone());
+                    }
+                    let digests = extract_mail_digests(&res.emails);
+                    let ids_only: Vec<&str> = digests.iter().map(|(id, _)| id.as_str()).collect();
+                    eprintln!(
+                        "[SYNC_DONE] compte={display_email} emails={} ids={:?}",
+                        res.emails.len(),
+                        ids_only,
+                    );
+                    let new_subjects = register_known_mails(
+                        &mut self.seen_accounts,
+                        &mut self.known_mail_keys,
+                        &display_email,
+                        &digests,
+                    );
+                    let notify_subjects: Vec<String> = if self.accounts.len() > 1 {
+                        new_subjects
+                            .into_iter()
+                            .map(|s| format!("[{display_email}] {s}"))
+                            .collect()
+                    } else {
+                        new_subjects
+                    };
+
+                    self.inbox = res.emails.into_iter().map(Arc::new).collect();
+                    self.selected_mail = 0;
+                    self.inbox_images_dirty = true;
+                    self.last_sync_error = None;
+                    self.last_sync_warning = if res.warnings.is_empty() {
+                        None
+                    } else {
+                        Some(res.warnings.join("\n"))
+                    };
+                    self.is_error = false;
+                    self.status = if count == 0 {
+                        "INBOX ouverte : 0 message sur le serveur".to_string()
+                    } else {
+                        format!("{count} message(s) récupéré(s)")
+                    };
+                    self.notify_new_mails(&notify_subjects);
+                }
+            }
+            Err(err) => {
+                eprintln!("[IMAP][ERREUR] {err}");
+                self.last_sync_error = Some(err.clone());
+                self.is_error = true;
+                self.status = err;
+            }
+        }
+    }
+
+    fn poll_imap_sync(&mut self, ctx: &egui::Context) {
+        if !self.is_syncing {
+            return;
+        }
+        ctx.request_repaint();
+
+        loop {
+            let polled = match &self.sync_rx {
+                Some(rx) => rx.try_recv(),
+                None => return,
+            };
+            match polled {
+                Ok(SyncMessage::Progress(step)) => self.status = step,
+                Ok(SyncMessage::Done(result)) => {
+                    self.finish_sync(result);
+                    return;
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.finish_sync(Err(
+                        "La synchronisation s'est interrompue de façon inattendue (voir la console)."
+                            .to_string(),
+                    ));
+                    return;
+                }
+            }
+        }
+    }
+
+    fn start_bg_check(&mut self, skip_active: bool) {
+        if self.is_bg_checking {
+            return;
+        }
+        let skip_email = if skip_active && !self.all_accounts_mode {
+            self.inbox_account
+                .clone()
+                .or_else(|| self.accounts.get(self.selected_account).map(|a| a.email.clone()))
+        } else {
+            None
+        };
+        let targets: Vec<AccountConfig> = self
+            .accounts
+            .iter()
+            .filter(|acc| match &skip_email {
+                Some(skip) => !acc.email.eq_ignore_ascii_case(skip),
+                None => true,
+            })
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        self.bg_check_rx = Some(rx);
+        self.is_bg_checking = true;
+
+        thread::spawn(move || {
+            for account in targets {
+                let email = account.email.clone();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    fetch_inbox_messages(&account, 25, &|_| {})
+                }));
+                let result = match outcome {
+                    Ok(Ok(res)) => Ok(extract_mail_digests(&res.emails)),
+                    Ok(Err(err)) => Err(err),
+                    Err(payload) => {
+                        let detail = payload
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| payload.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "cause inconnue".to_string());
+                        Err(format!("Le thread de vérification a planté : {detail}"))
+                    }
+                };
+                if tx
+                    .send(BgCheckMsg {
+                        email: email.clone(),
+                        result,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn poll_bg_check(&mut self, ctx: &egui::Context) {
+        if !self.is_bg_checking {
+            return;
+        }
+        let mut finished = false;
+        let mut pending_msgs = Vec::new();
+        if let Some(rx) = &self.bg_check_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(msg) => pending_msgs.push(msg),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            self.is_bg_checking = false;
+            return;
+        }
+
+        for msg in pending_msgs {
+            let still_exists = self
+                .accounts
+                .iter()
+                .any(|a| a.email.eq_ignore_ascii_case(&msg.email));
+            if !still_exists {
+                continue;
+            }
+            match msg.result {
+                Ok(digests) => {
+                    let new_subjects = register_known_mails(
+                        &mut self.seen_accounts,
+                        &mut self.known_mail_keys,
+                        &msg.email,
+                        &digests,
+                    );
+                    if !new_subjects.is_empty() {
+                        let notify_subjects: Vec<String> = if self.accounts.len() > 1 {
+                            new_subjects
+                                .into_iter()
+                                .map(|s| format!("[{}] {s}", msg.email))
+                                .collect()
+                        } else {
+                            new_subjects
+                        };
+                        self.notify_new_mails(&notify_subjects);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[BG_CHECK][ERREUR] {} : {err}", msg.email);
+                }
+            }
+        }
+
+        if finished {
+            self.is_bg_checking = false;
+            self.bg_check_rx = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    fn open_single_eml_in_inspector(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Email", &["eml", "txt"])
+            .pick_file()
+        {
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    self.raw_input = String::from_utf8_lossy(&bytes).into_owned();
+                    self.inspector_raw_bytes = bytes;
+                    self.parsed = inspect_email(&self.inspector_raw_bytes);
+                    self.inspector_images_dirty = true;
+                    self.status = format!("Chargé : {}", path.display());
+                    self.is_error = false;
+                }
+                Err(err) => {
+                    self.status = format!("Erreur : {err}");
+                    self.is_error = true;
+                }
+            }
+        }
+    }
+
+    fn analyze_current(&mut self) {
+        self.inspector_raw_bytes = self.raw_input.as_bytes().to_vec();
+        self.parsed = inspect_email(&self.inspector_raw_bytes);
+        self.inspector_images_dirty = true;
+        self.status = "Message analysé".to_string();
+        self.is_error = false;
+    }
+
+    fn apply_preset(&mut self, preset: ProviderPreset) {
+        let current_email = self.draft.email.trim().to_string();
+        let current_pass = self.draft.password.clone();
+        let mut next = AccountConfig::from_preset(preset);
+        if !current_email.is_empty() && !current_email.starts_with("utilisateur@") {
+            next.email = current_email.clone();
+            next.username = current_email;
+        }
+        next.password = current_pass;
+        self.draft = next;
+        self.status = format!("Préréglage {} appliqué", preset.label());
+        self.is_error = false;
+    }
+
+    fn save_draft_account(&mut self) {
+        let trimmed_email = self.draft.email.trim().to_string();
+        if trimmed_email.is_empty() {
+            self.status = "Adresse e-mail requise".to_string();
+            self.is_error = true;
+            return;
+        }
+        self.draft.email = trimmed_email.clone();
+
+        let typed_user = self.draft.username.trim();
+        if typed_user.is_empty()
+            || typed_user.starts_with("utilisateur@")
+            || !typed_user.contains('@')
+        {
+            self.draft.username = trimmed_email.clone();
+        } else {
+            self.draft.username = self.draft.username.trim().to_string();
+        }
+        self.draft.imap_host = self.draft.imap_host.trim().to_string();
+        self.draft.imap_port = self.draft.imap_port.trim().to_string();
+        self.draft.smtp_host = self.draft.smtp_host.trim().to_string();
+        self.draft.smtp_port = self.draft.smtp_port.trim().to_string();
+
+        if let Some(idx) = self
+            .accounts
+            .iter()
+            .position(|a| a.email.eq_ignore_ascii_case(&trimmed_email))
+        {
+            self.accounts[idx] = self.draft.clone();
+            self.selected_account = idx;
+        } else {
+            self.accounts.push(self.draft.clone());
+            self.selected_account = self.accounts.len() - 1;
+        }
+
+        if self.persist_config() {
+            self.status = format!("Compte {trimmed_email} sauvegardé");
+            self.is_error = false;
+        }
+    }
+
+    fn delete_selected_account(&mut self) {
+        if self.accounts.is_empty() {
+            return;
+        }
+        let removed = self.accounts.remove(self.selected_account);
+        let removed_key = removed.email.trim().to_ascii_lowercase();
+        self.seen_accounts.remove(&removed_key);
+        self.known_mail_keys
+            .retain(|k| !k.starts_with(&format!("{removed_key}:")));
+        if self.selected_account >= self.accounts.len() && !self.accounts.is_empty() {
+            self.selected_account = self.accounts.len() - 1;
+        } else if self.accounts.is_empty() {
+            self.selected_account = 0;
+        }
+        self.draft = self
+            .accounts
+            .get(self.selected_account)
+            .cloned()
+            .unwrap_or_else(|| AccountConfig::from_preset(ProviderPreset::Gmail));
+
+        if self.persist_config() {
+            self.status = format!("Compte {} supprimé", removed.email);
+            self.is_error = false;
+        }
+    }
+
+    fn save_attachment(&mut self, att: &MailAttachment) {
+        match write_attachment_in(
+            &attachment_dirs(att.mime_type.starts_with("image/")),
+            &att.filename,
+            &att.bytes,
+        ) {
+            Ok(path) => {
+                self.status = format!("Enregistré : {}", path.display());
+                self.is_error = false;
+            }
+            Err(err) => {
+                self.status = err;
+                self.is_error = true;
+            }
+        }
+    }
+
+    fn save_all_attachments(&mut self, entries: &[&AttachmentEntry]) {
+        let mut preferred: Option<PathBuf> = None;
+        let mut saved = 0usize;
+        let mut failures: Vec<String> = Vec::new();
+        let mut used_dir: Option<PathBuf> = None;
+        for entry in entries {
+            let mut dirs_list = attachment_dirs(entry.att.mime_type.starts_with("image/"));
+            if let Some(p) = &preferred {
+                dirs_list.retain(|d| d != p);
+                dirs_list.insert(0, p.clone());
+            }
+            match write_attachment_in(&dirs_list, &entry.att.filename, &entry.att.bytes) {
+                Ok(path) => {
+                    saved += 1;
+                    if let Some(parent) = path.parent() {
+                        preferred = Some(parent.to_path_buf());
+                        used_dir = Some(parent.to_path_buf());
+                    }
+                }
+                Err(err) => failures.push(err),
+            }
+        }
+        if failures.is_empty() {
+            let place = used_dir.map(|d| d.display().to_string()).unwrap_or_default();
+            self.status = format!("{saved} fichier(s) enregistré(s) dans {place}");
+            self.is_error = false;
+        } else {
+            self.status = format!(
+                "{saved} enregistré(s), {} échec(s) : {}",
+                failures.len(),
+                failures.join(" | ")
+            );
+            self.is_error = true;
+        }
+    }
+
+    fn open_link(&mut self, url: &str) {
+        match open::that(url) {
+            Ok(()) => {
+                self.status = "Lien ouvert dans le navigateur".to_string();
+                self.is_error = false;
+            }
+            Err(err) => {
+                self.status = format!("Impossible d'ouvrir le lien ({err})");
+                self.is_error = true;
+            }
+        }
+    }
+
+    fn open_html_in_browser(&mut self, raw: &[u8]) {
+        let Some(html) = build_html_view(raw, self.auto_load_remote_images) else {
+            self.status = "Impossible de construire l'affichage HTML de ce message.".to_string();
+            self.is_error = true;
+            return;
+        };
+        let dir = std::env::temp_dir().join("proton_rust_view");
+        if let Err(err) = fs::create_dir_all(&dir) {
+            self.status = format!("Impossible de créer {} : {err}", dir.display());
+            self.is_error = true;
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        self.html_view_counter += 1;
+        let path = dir.join(format!(
+            "message_{}_{}.html",
+            std::process::id(),
+            self.html_view_counter
+        ));
+        if let Err(err) = fs::write(&path, html) {
+            self.status = format!("Impossible d'écrire {} : {err}", path.display());
+            self.is_error = true;
+            return;
+        }
+        match open::that(&path) {
+            Ok(()) => {
+                self.status = "Message ouvert dans le navigateur".to_string();
+                self.is_error = false;
+            }
+            Err(err) => {
+                self.status = format!(
+                    "Impossible d'ouvrir le navigateur ({err}). Fichier : {}",
+                    path.display()
+                );
+                self.is_error = true;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_inline_image(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &OpenedMessage,
+        src: &str,
+        alt: &str,
+        width_hint: Option<f32>,
+        link: Option<&str>,
+        max_w: f32,
+    ) {
+        let lower = src.to_ascii_lowercase();
+        let found: Option<(egui::TextureHandle, egui::Vec2)> = if lower.starts_with("cid:") {
+            view.cid_index
+                .get(&lower)
+                .and_then(|i| view.attachments.get(*i))
+                .and_then(|e| e.texture.as_ref())
+                .map(|t| (t.handle.clone(), t.handle.resolution_vec2()))
+        } else if lower.starts_with("data:") {
+            view.data_textures
+                .get(src)
+                .map(|t| (t.handle.clone(), t.handle.resolution_vec2()))
+        } else {
+            self.remote_textures
+                .get(src)
+                .map(|t| (t.handle.clone(), t.handle.resolution_vec2()))
+        };
+
+        if let Some((handle, natural)) = found {
+            let target_w = width_hint.unwrap_or(natural.x).min(max_w).max(8.0);
+            let display = natural * (target_w / natural.x.max(1.0));
+            let resp = ui.add(
+                egui::Image::from_texture((handle.id(), display)).sense(egui::Sense::click()),
+            );
+            if resp.clicked() {
+                match link {
+                    Some(url) => self.open_link(url),
+                    None => {
+                        let name = if alt.is_empty() {
+                            "Image".to_string()
+                        } else {
+                            alt.to_string()
+                        };
+                        self.open_image(name, handle, None, "image".to_string());
+                    }
+                }
+            }
+            return;
+        }
+
+        let text = if self.loading_remote_urls.contains(src) {
+            "[chargement de l'image…]".to_string()
+        } else if self.failed_remote_urls.contains_key(src) {
+            "[image indisponible]".to_string()
+        } else if !alt.is_empty() {
+            format!("[{alt}]")
+        } else {
+            "[image]".to_string()
+        };
+        ui.label(
+            RichText::new(text)
+                .size(12.5)
+                .italics()
+                .color(pal::TEXT_DIM),
+        );
+    }
+
+    fn render_body(&mut self, ui: &mut egui::Ui, view: &OpenedMessage, fallback_text: &str) {
+        let text_color = pal::TEXT;
+
+        if view.blocks.is_empty() {
+            let content = if fallback_text.trim().is_empty() {
+                "(Message sans texte)"
+            } else {
+                fallback_text
+            };
+            ui.add(egui::Label::new(
+                RichText::new(content).size(15.0).color(text_color),
+            ));
+            return;
+        }
+
+        let pending = view
+            .remote_urls
+            .iter()
+            .filter(|u| {
+                !self.remote_textures.contains_key(*u)
+                    && !self.loading_remote_urls.contains(*u)
+                    && !self.failed_remote_urls.contains_key(*u)
+            })
+            .count();
+        if pending > 0 {
+            Frame::new()
+                .fill(Color32::from_rgb(34, 41, 56))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!("{pending} image(s) externe(s) non chargée(s)"))
+                            .size(13.0)
+                            .color(Color32::from_rgb(196, 206, 224)),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Afficher les images").size(14.0))
+                                .min_size(egui::vec2(ui.available_width(), 40.0)),
+                        )
+                        .clicked()
+                    {
+                        for url in &view.remote_urls {
+                            self.queue_remote_image(url);
+                        }
+                    }
+                });
+            ui.add_space(8.0);
+        }
+
+        let max_w = ui.available_width();
+        ui.spacing_mut().item_spacing.y = 2.0;
+        self.render_blocks(ui, view, &view.blocks, max_w);
+    }
+
+    fn render_blocks(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &OpenedMessage,
+        blocks: &[Block],
+        max_w: f32,
+    ) {
+        self.render_blocks_aligned(ui, view, blocks, max_w, false);
+    }
+
+    fn render_blocks_aligned(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &OpenedMessage,
+        blocks: &[Block],
+        max_w: f32,
+        force_center: bool,
+    ) {
+        for block in blocks {
+            match block {
+                Block::Rule => {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                }
+                Block::Paragraph {
+                    spans,
+                    heading,
+                    bullet,
+                    align,
+                } => {
+                    self.render_paragraph(
+                        ui,
+                        view,
+                        spans,
+                        *heading,
+                        *bullet,
+                        *align,
+                        max_w,
+                        force_center,
+                    );
+                    ui.add_space(if *heading > 0 { 8.0 } else { 5.0 });
+                }
+                Block::Columns(cols) => {
+                    let n = cols.len();
+                    let spacing = 8.0;
+                    let usable = (max_w - spacing * (n as f32 - 1.0)).max(1.0);
+                    let col_text_lens: Vec<usize> =
+                        cols.iter().map(|c| blocks_text_len(&c.blocks)).collect();
+                    let col_has_imgs: Vec<bool> =
+                        cols.iter().map(|c| blocks_has_image(&c.blocks)).collect();
+                    if should_stack_columns(n, usable, &col_text_lens, &col_has_imgs) {
+                        let is_img_and_card_link = n == 2
+                            && ((col_text_lens[0] == 0
+                                && col_has_imgs[0]
+                                && matches!(card_link_paragraph_count(&cols[1].blocks), Some(1..=5)))
+                                || (col_text_lens[1] == 0
+                                    && col_has_imgs[1]
+                                    && matches!(
+                                        card_link_paragraph_count(&cols[0].blocks),
+                                        Some(1..=5)
+                                    )));
+                        let child_center = force_center || is_img_and_card_link;
+                        for col in cols {
+                            self.render_blocks_aligned(ui, view, &col.blocks, max_w, child_center);
+                        }
+                        continue;
+                    }
+                    let total: f32 = cols.iter().map(|c| c.weight.max(1.0)).sum();
+                    let mut widths: Vec<f32> = cols
+                        .iter()
+                        .map(|c| (usable * c.weight.max(1.0) / total).max(40.0))
+                        .collect();
+                    let sum: f32 = widths.iter().sum();
+                    if sum > usable {
+                        let k = usable / sum;
+                        for w in &mut widths {
+                            *w *= k;
+                        }
+                    }
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = spacing;
+                        for (col, w) in cols.iter().zip(widths.iter()) {
+                            ui.vertical(|ui| {
+                                ui.set_width(*w);
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                self.render_blocks_aligned(ui, view, &col.blocks, *w, false);
+                            });
+                        }
+                    });
+                    ui.add_space(5.0);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_paragraph(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &OpenedMessage,
+        spans: &[Span],
+        heading: u8,
+        bullet: bool,
+        align: Align,
+        max_w: f32,
+        force_center: bool,
+    ) {
+        let text_color = pal::TEXT;
+        let link_color = Color32::from_rgb(110, 160, 255);
+        let size = match heading {
+            1 => 22.0,
+            2 => 19.0,
+            3 => 17.0,
+            _ => 15.0,
+        };
+        let effective_align = if !bullet && align == Align::Left && force_center {
+            Align::Center
+        } else {
+            align
+        };
+        let only_images = spans.iter().any(|s| matches!(s, Span::Image { .. }))
+            && spans.iter().all(|s| match s {
+                Span::Image { .. } => true,
+                Span::Text { text, .. } => text.trim().is_empty(),
+            });
+        let no_images = spans.iter().all(|s| !matches!(s, Span::Image { .. }));
+
+        if effective_align != Align::Left && only_images {
+            let layout_align = if effective_align == Align::Center {
+                egui::Align::Center
+            } else {
+                egui::Align::Max
+            };
+            ui.with_layout(egui::Layout::top_down(layout_align), |ui| {
+                for span in spans {
+                    if let Span::Image {
+                        src,
+                        alt,
+                        width,
+                        link,
+                    } = span
+                    {
+                        self.render_inline_image(ui, view, src, alt, *width, link.as_deref(), max_w);
+                    }
+                }
+            });
+            return;
+        }
+
+        let mut unique_link: Option<&str> = None;
+        let mut has_unlinked_text = false;
+        let mut has_multiple_links = false;
+        let mut total_text = String::new();
+        let mut any_bold = false;
+        for span in spans {
+            if let Span::Text {
+                text, bold, link, ..
+            } = span
+            {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                total_text.push_str(text);
+                if *bold {
+                    any_bold = true;
+                }
+                match link.as_deref() {
+                    Some(url) => match unique_link {
+                        None => unique_link = Some(url),
+                        Some(prev) if prev == url => {}
+                        Some(_) => has_multiple_links = true,
+                    },
+                    None => has_unlinked_text = true,
+                }
+            }
+        }
+        let whole_paragraph_is_one_link =
+            unique_link.is_some() && !has_unlinked_text && !has_multiple_links;
+        let plain_card_link =
+            whole_paragraph_is_one_link && is_plain_card_link(&total_text, heading, any_bold);
+
+        if effective_align != Align::Left
+            && no_images
+            && !has_multiple_links
+            && !(unique_link.is_some() && has_unlinked_text)
+        {
+            let link: Option<String> = unique_link.map(|u| u.to_string());
+            let halign = if effective_align == Align::Center {
+                egui::Align::Center
+            } else {
+                egui::Align::Max
+            };
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = max_w;
+            job.halign = halign;
+            for span in spans {
+                if let Span::Text {
+                    text, bold, italic, ..
+                } = span
+                {
+                    let show_as_link = link.is_some() && !plain_card_link;
+                    let color = if show_as_link {
+                        link_color
+                    } else if *bold || heading > 0 {
+                        Color32::WHITE
+                    } else {
+                        text_color
+                    };
+                    job.append(
+                        text,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::proportional(size),
+                            color,
+                            italics: *italic,
+                            underline: if show_as_link {
+                                Stroke::new(1.0, link_color)
+                            } else {
+                                Stroke::NONE
+                            },
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            let mut label = egui::Label::new(job).halign(halign);
+            if link.is_some() {
+                label = label.sense(egui::Sense::click());
+            }
+            let resp = ui
+                .with_layout(egui::Layout::top_down(halign), |ui| ui.add(label))
+                .inner;
+            if let (Some(url), true) = (link.as_deref(), resp.clicked()) {
+                self.open_link(url);
+            }
+            return;
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if bullet {
+                ui.label(RichText::new("•  ").size(size).color(text_color));
+            }
+            for span in spans {
+                match span {
+                    Span::Text {
+                        text,
+                        bold,
+                        italic,
+                        link,
+                    } => {
+                        let mut rt = RichText::new(text.as_str()).size(size);
+                        if *bold {
+                            rt = rt.strong();
+                        }
+                        if *italic {
+                            rt = rt.italics();
+                        }
+                        if let Some(url) = link {
+                            let resp = if plain_card_link {
+                                let color = if *bold || heading > 0 {
+                                    Color32::WHITE
+                                } else {
+                                    text_color
+                                };
+                                ui.add(
+                                    egui::Label::new(rt.color(color)).sense(egui::Sense::click()),
+                                )
+                            } else {
+                                rt = rt.color(link_color).underline();
+                                ui.add(egui::Label::new(rt).sense(egui::Sense::click()))
+                            };
+                            if resp.clicked() {
+                                self.open_link(url);
+                            }
+                        } else {
+                            let color = if *bold || heading > 0 {
+                                Color32::WHITE
+                            } else {
+                                text_color
+                            };
+                            ui.add(egui::Label::new(rt.color(color)));
+                        }
+                    }
+                    Span::Image {
+                        src,
+                        alt,
+                        width,
+                        link,
+                    } => {
+                        self.render_inline_image(ui, view, src, alt, *width, link.as_deref(), max_w);
+                    }
+                }
+            }
+        });
+    }
+
+    fn render_attachments(&mut self, ui: &mut egui::Ui, view: &OpenedMessage) {
+        let visible: Vec<&AttachmentEntry> =
+            view.attachments.iter().filter(|e| !e.inline_used).collect();
+        if visible.is_empty() {
+            return;
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        ui.label(
+            RichText::new(format!("PIÈCES JOINTES ({})", visible.len()))
+                .size(12.0)
+                .strong()
+                .color(pal::TEXT_DIM),
+        );
+        ui.add_space(6.0);
+
+        if visible.len() > 1
+            && ui
+                .add(
+                    egui::Button::new(RichText::new("Tout enregistrer").size(14.0))
+                        .min_size(egui::vec2(ui.available_width(), 40.0)),
+                )
+                .clicked()
+        {
+            self.save_all_attachments(&visible);
+        }
+        ui.add_space(6.0);
+
+        for entry in visible {
+            Frame::new()
+                .fill(pal::SURFACE)
+                .stroke(Stroke::new(1.0, pal::HAIRLINE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(
+                        RichText::new(&entry.att.filename)
+                            .strong()
+                            .size(14.0)
+                            .color(Color32::from_rgb(226, 232, 245)),
+                    ));
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {}",
+                            entry.att.mime_type,
+                            human_size(entry.att.bytes.len())
+                        ))
+                        .size(12.0)
+                        .color(pal::TEXT_DIM),
+                    );
+
+                    if let Some(tex) = &entry.texture {
+                        ui.add_space(6.0);
+                        let tex_size = tex.handle.resolution_vec2();
+                        let max_w = ui.available_width().max(80.0);
+                        let scale = if tex_size.x > max_w {
+                            max_w / tex_size.x
+                        } else {
+                            1.0
+                        };
+                        ui.add(egui::Image::from_texture((
+                            tex.handle.id(),
+                            tex_size * scale,
+                        )));
+                    }
+                    if let Some(note) = &entry.preview_note {
+                        ui.label(
+                            RichText::new(note)
+                                .size(12.0)
+                                .color(Color32::from_rgb(250, 204, 21)),
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    let is_pdf = entry.att.mime_type == "application/pdf"
+                        || entry.att.filename.to_ascii_lowercase().ends_with(".pdf");
+                    let can_view = is_pdf || entry.texture.is_some();
+                    ui.horizontal(|ui| {
+                        let full = ui.available_width();
+                        let w = if can_view { (full - 8.0) / 2.0 } else { full };
+                        if can_view
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Afficher").size(14.0).strong(),
+                                    )
+                                    .fill(pal::ACCENT_BG)
+                                    .stroke(Stroke::NONE)
+                                    .min_size(egui::vec2(w, 40.0)),
+                                )
+                                .clicked()
+                        {
+                            if is_pdf {
+                                self.open_pdf(entry.att.filename.clone(), entry.att.bytes.clone());
+                            } else if let Some(tex) = &entry.texture {
+                                self.open_image(
+                                    entry.att.filename.clone(),
+                                    tex.handle.clone(),
+                                    Some(Arc::new(entry.att.bytes.clone())),
+                                    entry.att.mime_type.clone(),
+                                );
+                            }
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Enregistrer").size(14.0))
+                                    .min_size(egui::vec2(w, 40.0)),
+                            )
+                            .clicked()
+                        {
+                            self.save_attachment(&entry.att);
+                        }
+                    });
+                });
+            ui.add_space(8.0);
+        }
+    }
+
+    fn current_account(&self) -> Option<AccountConfig> {
+        if let Some(mapped_email) = self.mail_account_map.get(&self.selected_mail) {
+            if let Some(acc) = self
+                .accounts
+                .iter()
+                .find(|a| a.email.eq_ignore_ascii_case(mapped_email))
+            {
+                return Some(acc.clone());
+            }
+        }
+        if let Some(email) = &self.inbox_account {
+            if let Some(acc) = self.accounts.iter().find(|a| &a.email == email) {
+                return Some(acc.clone());
+            }
+        }
+        self.accounts.get(self.selected_account).cloned()
+    }
+
+    fn start_delete(&mut self) {
+        self.confirm_delete = false;
+        if self.is_deleting {
+            return;
+        }
+        let Some(mail) = self.inbox.get(self.selected_mail).cloned() else {
+            return;
+        };
+        let Some(uid) = mail.uid else {
+            self.status =
+                "Ce message ne vient pas d'un serveur : suppression impossible.".to_string();
+            self.is_error = true;
+            return;
+        };
+        let Some(account) = self.current_account() else {
+            self.status = "Aucun compte configuré.".to_string();
+            self.is_error = true;
+            return;
+        };
+
+        let (tx, rx) = mpsc::channel();
+        self.delete_rx = Some(rx);
+        self.is_deleting = true;
+        self.is_error = false;
+        self.status = "Suppression en cours...".to_string();
+
+        let validity = mail.uid_validity;
+        let email = account.email.clone();
+        thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                delete_inbox_message(&account, uid, validity)
+            }));
+            let result = outcome
+                .unwrap_or_else(|_| Err("La suppression a planté (voir la console).".to_string()));
+            let _ = tx.send(DeleteMsg {
+                uid,
+                account: email,
+                result,
+            });
+        });
+    }
+
+    fn finish_delete(&mut self, msg: DeleteMsg) {
+        self.is_deleting = false;
+        self.delete_rx = None;
+        match msg.result {
+            Ok(outcome) => {
+                if self.all_accounts_mode
+                    || self.inbox_account.as_deref() == Some(msg.account.as_str())
+                {
+                    self.inbox.retain(|m| m.uid != Some(msg.uid));
+                }
+                self.selected_mail = 0;
+                self.inbox_images_dirty = true;
+                if self.page == Page::Message {
+                    self.page = Page::Inbox;
+                }
+                self.is_error = false;
+                self.status = match outcome {
+                    DeleteOutcome::MovedToTrash(folder) => {
+                        format!("Message déplacé vers « {folder} »")
+                    }
+                    DeleteOutcome::DeletedPermanently => {
+                        "Message supprimé définitivement (aucune corbeille trouvée)".to_string()
+                    }
+                };
+            }
+            Err(err) => {
+                eprintln!("[IMAP][ERREUR] Suppression : {err}");
+                self.status = err;
+                self.is_error = true;
+            }
+        }
+    }
+
+    fn start_reply(&mut self) {
+        let Some(mail) = self.inbox.get(self.selected_mail).cloned() else {
+            return;
+        };
+        let draft = build_reply_draft(&mail.parsed);
+        self.compose = ComposeDraft {
+            to: draft.to,
+            subject: draft.subject,
+            body: draft.body,
+            in_reply_to: draft.in_reply_to,
+            references: draft.references,
+            attachments: Vec::new(),
+        };
+        self.compose_error = None;
+        self.compose_return = Page::Message;
+        self.compose_is_reply = true;
+        self.page = Page::Compose;
+    }
+
+    fn start_new_message(&mut self) {
+        self.compose = ComposeDraft::default();
+        self.compose_error = None;
+        self.attach_path_input.clear();
+        self.compose_return = Page::Inbox;
+        self.compose_is_reply = false;
+        self.page = Page::Compose;
+    }
+
+    fn add_attachment_bytes(&mut self, filename: String, bytes: Vec<u8>) {
+        let total: usize = self.compose.attachments.iter().map(|a| a.bytes.len()).sum();
+        if let Err(err) = check_attachment_budget(total, bytes.len()) {
+            self.compose_error = Some(err);
+            return;
+        }
+        let name = sanitize_filename(&filename);
+        let mime_type = guess_mime(&name).to_string();
+        self.compose.attachments.push(OutgoingAttachment {
+            filename: name,
+            mime_type,
+            bytes,
+        });
+        self.compose_error = None;
+    }
+
+    fn add_attachment_from_path(&mut self, path: &Path) {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("fichier")
+            .to_string();
+        let meta = match fs::metadata(path) {
+            Ok(m) => m,
+            Err(err) => {
+                self.compose_error =
+                    Some(format!("Impossible de lire {} : {err}", path.display()));
+                return;
+            }
+        };
+        if !meta.is_file() {
+            self.compose_error = Some(format!("{} n'est pas un fichier.", path.display()));
+            return;
+        }
+        let total: usize = self.compose.attachments.iter().map(|a| a.bytes.len()).sum();
+        if let Err(err) = check_attachment_budget(total, meta.len() as usize) {
+            self.compose_error = Some(err);
+            return;
+        }
+        match fs::read(path) {
+            Ok(bytes) => self.add_attachment_bytes(name, bytes),
+            Err(err) => {
+                self.compose_error =
+                    Some(format!("Impossible de lire {} : {err}", path.display()));
+            }
+        }
+    }
+
+    fn pick_attachments(&mut self) {
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(dir) = dirs::download_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(paths) = dialog.pick_files() {
+            for p in paths {
+                self.add_attachment_from_path(&p);
+            }
+        }
+    }
+
+    fn add_attachment_from_typed_path(&mut self) {
+        let raw = self
+            .attach_path_input
+            .trim()
+            .trim_matches(['"', '\''])
+            .to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let path = if let Some(rest) = raw.strip_prefix("~/") {
+            dirs::home_dir()
+                .map(|h| h.join(rest))
+                .unwrap_or_else(|| PathBuf::from(&raw))
+        } else {
+            PathBuf::from(&raw)
+        };
+        let before = self.compose.attachments.len();
+        self.add_attachment_from_path(&path);
+        if self.compose.attachments.len() > before {
+            self.attach_path_input.clear();
+        }
+    }
+
+    fn start_send(&mut self) {
+        if self.is_sending {
+            return;
+        }
+        let to = self.compose.to.trim().to_string();
+        if !to.contains('@') {
+            self.compose_error =
+                Some("Destinataire invalide : renseigne une adresse e-mail.".to_string());
+            return;
+        }
+        let Some(account) = self.current_account() else {
+            self.compose_error = Some("Aucun compte configuré pour envoyer.".to_string());
+            return;
+        };
+
+        let mail = OutgoingMail {
+            to,
+            subject: self.compose.subject.clone(),
+            body: self.compose.body.clone(),
+            in_reply_to: self.compose.in_reply_to.clone(),
+            references: self.compose.references.clone(),
+            attachments: self.compose.attachments.clone(),
+        };
+
+        let (tx, rx) = mpsc::channel();
+        self.send_rx = Some(rx);
+        self.is_sending = true;
+        self.compose_error = None;
+        self.is_error = false;
+        self.status = "Envoi en cours...".to_string();
+
+        thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                send_mail(&account, &mail)
+            }));
+            let result =
+                outcome.unwrap_or_else(|_| Err("L'envoi a planté (voir la console).".to_string()));
+            let _ = tx.send(result);
+        });
+    }
+
+    fn open_pdf(&mut self, name: String, bytes: Vec<u8>) {
+        match pdfview::inspect(&bytes) {
+            Ok(info) => {
+                self.pdf_generation += 1;
+                let n = info.page_sizes.len();
+                self.pdf = Some(PdfViewState {
+                    name,
+                    bytes: Arc::new(bytes),
+                    sizes: info.page_sizes,
+                    truncated: info.truncated,
+                    textures: (0..n).map(|_| None).collect(),
+                    pending: vec![None; n],
+                    errors: vec![None; n],
+                    zoom: 1.0,
+                    generation: self.pdf_generation,
+                });
+                self.pdf_return = self.page;
+                self.page = Page::PdfViewer;
+                self.status.clear();
+            }
+            Err(err) => {
+                self.status = format!("Impossible d'afficher « {name} » : {err}");
+                self.is_error = true;
+            }
+        }
+    }
+
+    fn open_image(
+        &mut self,
+        name: String,
+        texture: egui::TextureHandle,
+        bytes: Option<Arc<Vec<u8>>>,
+        mime_type: String,
+    ) {
+        self.image_view = Some(ImageViewState {
+            name,
+            texture,
+            bytes,
+            mime_type,
+            zoom: 1.0,
+        });
+        self.image_return = self.page;
+        self.page = Page::ImageViewer;
+    }
+
+    fn close_image(&mut self) {
+        self.image_view = None;
+        self.page = self.image_return;
+    }
+
+    fn render_image_viewer(&mut self, ui: &mut egui::Ui) {
+        let view_w = ui.available_width();
+        let view_h = ui.available_height();
+        let zoom_delta = ui.input(|i| i.zoom_delta());
+
+        let Some(st) = self.image_view.as_mut() else {
+            self.page = self.image_return;
+            return;
+        };
+        if (zoom_delta - 1.0).abs() > 0.001 {
+            st.zoom = (st.zoom * zoom_delta).clamp(1.0, 6.0);
+        }
+
+        let natural = st.texture.resolution_vec2();
+        let fit = (view_w / natural.x.max(1.0)).min(view_h / natural.y.max(1.0));
+        let size = natural * fit * st.zoom;
+        let texture_id = st.texture.id();
+
+        egui::ScrollArea::both()
+            .id_salt("image_viewer_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let pad_x = ((view_w - size.x) / 2.0).max(0.0);
+                let pad_y = ((view_h - size.y) / 2.0).max(0.0);
+                ui.add_space(pad_y);
+                ui.horizontal(|ui| {
+                    ui.add_space(pad_x);
+                    ui.add(egui::Image::from_texture((texture_id, size)));
+                });
+                ui.add_space(pad_y);
+            });
+    }
+
+    fn close_pdf(&mut self) {
+        self.pdf = None;
+        self.page = self.pdf_return;
+    }
+
+    fn poll_pdf(&mut self, ctx: &egui::Context) {
+        while let Ok(job) = self.pdf_rx.try_recv() {
+            let Some(st) = self.pdf.as_mut() else {
+                continue;
+            };
+            if job.generation != st.generation || job.page >= st.textures.len() {
+                continue;
+            }
+            st.pending[job.page] = None;
+            match job.result {
+                Ok(img) => {
+                    let color = egui::ColorImage::from_rgba_premultiplied(
+                        [img.width, img.height],
+                        &img.rgba,
+                    );
+                    let tex = ctx.load_texture(
+                        format!("pdf{}_{}_{}", job.generation, job.page, job.pixel_width),
+                        color,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    st.textures[job.page] = Some((tex, job.pixel_width));
+                    st.errors[job.page] = None;
+                }
+                Err(err) => st.errors[job.page] = Some(err),
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn request_pdf_page(&mut self, page: usize, pixel_width: u32) {
+        let Some(st) = self.pdf.as_mut() else {
+            return;
+        };
+        if st.pending[page].is_some() {
+            return;
+        }
+        st.pending[page] = Some(pixel_width);
+        let bytes = Arc::clone(&st.bytes);
+        let tx = self.pdf_tx.clone();
+        let generation = st.generation;
+        thread::spawn(move || {
+            let result = pdfview::render_page(&bytes, page, pixel_width);
+            let _ = tx.send(PdfJobResult {
+                generation,
+                page,
+                pixel_width,
+                result,
+            });
+        });
+    }
+
+    fn render_pdf_viewer(&mut self, ui: &mut egui::Ui) {
+        let ppp = ui.ctx().pixels_per_point();
+        let view_w = ui.available_width();
+
+        let zoom_delta = ui.input(|i| i.zoom_delta());
+        if let Some(st) = self.pdf.as_mut() {
+            if (zoom_delta - 1.0).abs() > 0.001 {
+                st.zoom = (st.zoom * zoom_delta).clamp(1.0, 4.0);
+            }
+        } else {
+            self.page = self.pdf_return;
+            return;
+        }
+
+        let mut to_request: Vec<(usize, u32)> = Vec::new();
+
+        if let Some(st) = self.pdf.as_mut() {
+            let zoom = st.zoom;
+            let page_w = (view_w - 2.0) * zoom;
+
+            egui::ScrollArea::both()
+                .id_salt(("pdf_scroll", st.generation))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    if st.truncated {
+                        ui.label(
+                            RichText::new(format!(
+                                "Seules les {} premières pages sont affichées.",
+                                pdfview::MAX_PAGES
+                            ))
+                            .size(12.0)
+                            .color(pal::TEXT_DIM),
+                        );
+                    }
+
+                    let loaded = st.textures.iter().filter(|t| t.is_some()).count();
+                    for i in 0..st.sizes.len() {
+                        let (w_pt, h_pt) = st.sizes[i];
+                        let page_h = page_w * h_pt / w_pt.max(1.0);
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(page_w, page_h),
+                            egui::Sense::hover(),
+                        );
+                        let visible = ui.is_rect_visible(rect);
+
+                        if !visible && loaded > 4 {
+                            st.textures[i] = None;
+                        }
+
+                        ui.painter().rect_filled(rect, 2.0, Color32::WHITE);
+
+                        if !visible {
+                            continue;
+                        }
+
+                        let wanted_px = ((page_w * ppp).round() as u32)
+                            .clamp(400, pdfview::MAX_PIXEL_WIDTH);
+                        match &st.textures[i] {
+                            Some((tex, px)) => {
+                                ui.painter().image(
+                                    tex.id(),
+                                    rect,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    Color32::WHITE,
+                                );
+                                if (*px as f32) < wanted_px as f32 * 0.75
+                                    && st.pending[i].is_none()
+                                    && st.errors[i].is_none()
+                                {
+                                    to_request.push((i, wanted_px));
+                                }
+                            }
+                            None => {
+                                if let Some(err) = &st.errors[i] {
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        err,
+                                        egui::FontId::proportional(13.0),
+                                        Color32::from_rgb(160, 60, 60),
+                                    );
+                                } else {
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "Chargement de la page...",
+                                        egui::FontId::proportional(13.0),
+                                        Color32::from_rgb(120, 120, 120),
+                                    );
+                                    if st.pending[i].is_none() {
+                                        to_request.push((i, wanted_px));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ui.add_space(16.0);
+                });
+        }
+
+        for (page, px) in to_request {
+            self.request_pdf_page(page, px);
+        }
+    }
+
+    fn poll_background_ops(&mut self, ctx: &egui::Context) {
+        self.poll_pdf(ctx);
+        if let Some(rx) = &self.delete_rx {
+            match rx.try_recv() {
+                Ok(msg) => self.finish_delete(msg),
+                Err(TryRecvError::Empty) => ctx.request_repaint(),
+                Err(TryRecvError::Disconnected) => {
+                    self.is_deleting = false;
+                    self.delete_rx = None;
+                    self.status =
+                        "La suppression s'est interrompue de façon inattendue.".to_string();
+                    self.is_error = true;
+                }
+            }
+        }
+
+        if let Some(rx) = &self.send_rx {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.is_sending = false;
+                    self.send_rx = None;
+                    self.compose_error = None;
+                    self.is_error = false;
+                    self.status = "Message envoyé".to_string();
+                    self.compose = ComposeDraft::default();
+                    self.page = if self.compose_return == Page::Message
+                        && self.inbox.get(self.selected_mail).is_some()
+                    {
+                        Page::Message
+                    } else {
+                        Page::Inbox
+                    };
+                }
+                Ok(Err(err)) => {
+                    eprintln!("[SMTP][ERREUR] {err}");
+                    self.is_sending = false;
+                    self.send_rx = None;
+                    self.compose_error = Some(err.clone());
+                    self.status = err;
+                    self.is_error = true;
+                }
+                Err(TryRecvError::Empty) => ctx.request_repaint(),
+                Err(TryRecvError::Disconnected) => {
+                    self.is_sending = false;
+                    self.send_rx = None;
+                    self.compose_error =
+                        Some("L'envoi s'est interrompu de façon inattendue.".to_string());
+                    self.is_error = true;
+                }
+            }
+        }
+    }
+
+    fn select_account_and_sync(&mut self, idx: usize) {
+        if idx >= self.accounts.len() {
+            return;
+        }
+        self.all_accounts_mode = false;
+        self.selected_account = idx;
+        self.draft = self.accounts[idx].clone();
+        let _ = self.persist_config();
+        self.inbox.clear();
+        self.mail_account_map.clear();
+        self.selected_mail = 0;
+        self.inbox_images_dirty = true;
+        self.page = Page::Inbox;
+        self.start_imap_sync();
+    }
+
+    fn render_topbar(&mut self, ui: &mut egui::Ui) {
+        let page = self.page;
+
+        if self.status != self.status_shown {
+            self.status_shown = self.status.clone();
+            self.status_changed = Instant::now();
+        }
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            match page {
+                Page::Inbox => {
+                    let mut chosen: Option<usize> = None;
+                    let mut select_all = false;
+                    let mut open_accounts = false;
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let more = icon_button(ui, Icon::More, true);
+                        egui::Popup::menu(&more)
+                            .align(egui::RectAlign::BOTTOM_END)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| {
+                                ui.set_min_width(220.0);
+                                if ui.button("Comptes").clicked() {
+                                    self.page = Page::Accounts;
+                                    ui.close();
+                                }
+                                ui.separator();
+                                let vk_label = match self.vk_mode {
+                                    VkMode::Auto => "Clavier à l'écran : auto",
+                                    VkMode::Always => "Clavier à l'écran : toujours",
+                                    VkMode::Never => "Clavier à l'écran : jamais",
+                                };
+                                if ui.button(vk_label).clicked() {
+                                    self.vk_mode = match self.vk_mode {
+                                        VkMode::Auto => VkMode::Always,
+                                        VkMode::Always => VkMode::Never,
+                                        VkMode::Never => VkMode::Auto,
+                                    };
+                                }
+                                ui.separator();
+                                ui.menu_button("Vérification auto", |ui| {
+                                    for (secs, label) in [
+                                        (0u64, "Désactivée"),
+                                        (60, "1 min"),
+                                        (180, "3 min"),
+                                        (300, "5 min"),
+                                        (600, "10 min"),
+                                        (900, "15 min"),
+                                        (1800, "30 min"),
+                                    ] {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.poll_interval_secs,
+                                                secs,
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.last_auto_check = Instant::now();
+                                            self.save_poll_interval();
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                ui.separator();
+                                ui.label(
+                                    RichText::new("Taille de l'interface")
+                                        .size(12.0)
+                                        .color(pal::TEXT_DIM),
+                                );
+                                ui.horizontal(|ui| {
+                                    let mut changed = false;
+                                    if ui.button("  A-  ").clicked() {
+                                        self.ui_scale_user =
+                                            (self.ui_scale_user / 1.15).clamp(0.5, 3.0);
+                                        changed = true;
+                                    }
+                                    if ui.button("Auto").clicked() {
+                                        self.ui_scale_user = 1.0;
+                                        changed = true;
+                                    }
+                                    if ui.button("  A+  ").clicked() {
+                                        self.ui_scale_user =
+                                            (self.ui_scale_user * 1.15).clamp(0.5, 3.0);
+                                        changed = true;
+                                    }
+                                    if changed {
+                                        let _ = self.persist_config();
+                                    }
+                                });
+                            });
+
+                        if icon_button(ui, Icon::Compose, !self.accounts.is_empty())
+                            .on_hover_text("Nouveau message")
+                            .clicked()
+                        {
+                            self.start_new_message();
+                        }
+                        if icon_button(ui, Icon::Refresh, !self.is_syncing)
+                            .on_hover_text("Actualiser")
+                            .clicked()
+                        {
+                            self.start_imap_sync();
+                        }
+
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let selected_text = if self.all_accounts_mode {
+                                "Tous les comptes".to_string()
+                            } else {
+                                self.accounts
+                                    .get(self.selected_account)
+                                    .map(|a| a.email.clone())
+                                    .unwrap_or_else(|| "Aucune boîte".to_string())
+                            };
+                            egui::ComboBox::from_id_salt("account_picker")
+                                .selected_text(RichText::new(selected_text).size(15.0).strong())
+                                .width((ui.available_width() - 8.0).max(90.0))
+                                .show_ui(ui, |ui| {
+                                    if self.accounts.len() > 1
+                                        && ui
+                                            .selectable_label(
+                                                self.all_accounts_mode,
+                                                "Tous les comptes",
+                                            )
+                                            .clicked()
+                                    {
+                                        select_all = true;
+                                    }
+                                    if self.accounts.len() > 1 {
+                                        ui.separator();
+                                    }
+                                    for (i, acc) in self.accounts.iter().enumerate() {
+                                        if ui
+                                            .selectable_label(
+                                                !self.all_accounts_mode
+                                                    && i == self.selected_account,
+                                                &acc.email,
+                                            )
+                                            .clicked()
+                                        {
+                                            chosen = Some(i);
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .selectable_label(false, "Gérer les comptes...")
+                                        .clicked()
+                                    {
+                                        open_accounts = true;
+                                    }
+                                });
+                        });
+                    });
+
+                    if select_all {
+                        self.sync_all_accounts();
+                    }
+                    if let Some(i) = chosen {
+                        self.select_account_and_sync(i);
+                    }
+                    if open_accounts {
+                        self.page = Page::Accounts;
+                    }
+                }
+                Page::Message => {
+                    if icon_button(ui, Icon::Back, true)
+                        .on_hover_text("Retour")
+                        .clicked()
+                    {
+                        self.page = Page::Inbox;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let current = self.inbox.get(self.selected_mail).cloned();
+                        let can_delete =
+                            current.as_ref().is_some_and(|m| m.uid.is_some()) && !self.is_deleting;
+                        let can_reply = current
+                            .as_ref()
+                            .is_some_and(|m| !m.parsed.from_email.is_empty())
+                            && !self.accounts.is_empty();
+
+                        let more = icon_button(ui, Icon::More, true);
+                        egui::Popup::menu(&more)
+                            .align(egui::RectAlign::BOTTOM_END)
+                            .show(|ui| {
+                                ui.set_min_width(230.0);
+                                let Some(current) = current.clone() else {
+                                    return;
+                                };
+                                if ui.button("Ouvrir dans le navigateur").clicked() {
+                                    ui.close();
+                                    self.open_html_in_browser(&current.raw_bytes);
+                                }
+                                let toggle = if self.show_raw_in_inbox {
+                                    "Afficher le message"
+                                } else {
+                                    "Voir la source .eml"
+                                };
+                                if ui.button(toggle).clicked() {
+                                    self.show_raw_in_inbox = !self.show_raw_in_inbox;
+                                    ui.close();
+                                }
+                                if ui.button("Ouvrir dans l'inspecteur").clicked() {
+                                    self.raw_input = current.raw_text.clone();
+                                    self.inspector_raw_bytes = current.raw_bytes.clone();
+                                    self.parsed = current.parsed.clone();
+                                    self.inspector_images_dirty = true;
+                                    self.page = Page::Inspector;
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui
+                                    .checkbox(
+                                        &mut self.auto_load_remote_images,
+                                        "Charger les images externes",
+                                    )
+                                    .changed()
+                                {
+                                    let _ = self.persist_config();
+                                    if self.auto_load_remote_images {
+                                        self.inbox_images_dirty = true;
+                                    }
+                                }
+                            });
+
+                        if icon_button(ui, Icon::Trash, can_delete)
+                            .on_hover_text("Supprimer")
+                            .clicked()
+                        {
+                            self.confirm_delete = true;
+                        }
+                        if icon_button(ui, Icon::Reply, can_reply)
+                            .on_hover_text("Répondre")
+                            .clicked()
+                        {
+                            self.start_reply();
+                        }
+                    });
+                }
+                Page::Compose => {
+                    if icon_button(ui, Icon::Back, true)
+                        .on_hover_text("Annuler")
+                        .clicked()
+                    {
+                        self.page = self.compose_return;
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(if self.compose_is_reply {
+                            "Réponse"
+                        } else {
+                            "Nouveau message"
+                        })
+                        .size(16.0)
+                        .strong()
+                        .color(pal::TEXT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(4.0);
+                        let label = if self.is_sending {
+                            "Envoi..."
+                        } else {
+                            "Envoyer"
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.is_sending,
+                                egui::Button::new(
+                                    RichText::new(label)
+                                        .strong()
+                                        .size(14.0)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(pal::ACCENT_BG)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(18))
+                                .min_size(egui::vec2(96.0, 36.0)),
+                            )
+                            .clicked()
+                        {
+                            self.start_send();
+                        }
+                    });
+                }
+                Page::ImageViewer => {
+                    if icon_button(ui, Icon::Back, true)
+                        .on_hover_text("Retour")
+                        .clicked()
+                    {
+                        self.close_image();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut save: Option<MailAttachment> = None;
+                        if let Some(st) = self.image_view.as_mut() {
+                            if let Some(bytes) = &st.bytes {
+                                if ui
+                                    .add(egui::Button::new(RichText::new("Enregistrer").size(13.5)))
+                                    .clicked()
+                                {
+                                    save = Some(MailAttachment {
+                                        filename: st.name.clone(),
+                                        mime_type: st.mime_type.clone(),
+                                        content_id: None,
+                                        bytes: (**bytes).clone(),
+                                    });
+                                }
+                            }
+                            if ui
+                                .add(egui::Button::new("+").min_size(egui::vec2(36.0, 32.0)))
+                                .clicked()
+                            {
+                                st.zoom = (st.zoom * 1.25).clamp(1.0, 6.0);
+                            }
+                            if ui
+                                .add(egui::Button::new("-").min_size(egui::vec2(36.0, 32.0)))
+                                .clicked()
+                            {
+                                st.zoom = (st.zoom / 1.25).clamp(1.0, 6.0);
+                            }
+                            let name = st.name.clone();
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(name).size(14.0).strong().color(pal::TEXT),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                        }
+                        if let Some(att) = save {
+                            self.save_attachment(&att);
+                        }
+                    });
+                }
+                Page::PdfViewer => {
+                    if icon_button(ui, Icon::Back, true)
+                        .on_hover_text("Retour")
+                        .clicked()
+                    {
+                        self.close_pdf();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut save: Option<MailAttachment> = None;
+                        if let Some(st) = self.pdf.as_mut() {
+                            if ui
+                                .add(egui::Button::new(RichText::new("Enregistrer").size(13.5)))
+                                .clicked()
+                            {
+                                save = Some(MailAttachment {
+                                    filename: st.name.clone(),
+                                    mime_type: "application/pdf".to_string(),
+                                    content_id: None,
+                                    bytes: (*st.bytes).clone(),
+                                });
+                            }
+                            if ui
+                                .add(egui::Button::new("+").min_size(egui::vec2(36.0, 32.0)))
+                                .clicked()
+                            {
+                                st.zoom = (st.zoom * 1.25).clamp(1.0, 4.0);
+                            }
+                            if ui
+                                .add(egui::Button::new("-").min_size(egui::vec2(36.0, 32.0)))
+                                .clicked()
+                            {
+                                st.zoom = (st.zoom / 1.25).clamp(1.0, 4.0);
+                            }
+                            let name = st.name.clone();
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(name).size(14.0).strong().color(pal::TEXT),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                        }
+                        if let Some(att) = save {
+                            self.save_attachment(&att);
+                        }
+                    });
+                }
+                Page::Accounts | Page::Inspector => {
+                    if icon_button(ui, Icon::Back, true)
+                        .on_hover_text("Retour")
+                        .clicked()
+                    {
+                        self.page = Page::Inbox;
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(if page == Page::Accounts {
+                            "Comptes"
+                        } else {
+                            "Inspecteur .eml"
+                        })
+                        .size(16.0)
+                        .strong()
+                        .color(pal::TEXT),
+                    );
+                }
+            }
+        });
+
+        let busy = self.is_syncing || self.is_deleting || self.is_sending;
+        let recent = self.status_changed.elapsed() < Duration::from_secs(6);
+        if !self.status.is_empty() && (recent || self.is_error || busy) {
+            let color = if self.is_error {
+                pal::DANGER
+            } else if busy {
+                Color32::from_rgb(232, 196, 90)
+            } else {
+                pal::TEXT_DIM
+            };
+            ui.add(
+                egui::Label::new(RichText::new(&self.status).size(11.5).color(color)).truncate(),
+            );
+            if recent && !busy && !self.is_error {
+                ui.ctx().request_repaint_after(Duration::from_millis(1000));
+            }
+        }
+
+        ui.add_space(2.0);
+        ui.add(egui::Separator::default().spacing(4.0));
+    }
+
+    fn render_inbox(&mut self, ui: &mut egui::Ui) {
+        let mut dismiss_error = false;
+        if let Some(err) = &self.last_sync_error {
+            Frame::new()
+                .fill(Color32::from_rgb(48, 22, 26))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(200, 72, 72)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Erreur de synchronisation IMAP :")
+                                .strong()
+                                .color(Color32::from_rgb(252, 165, 165)),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err).color(Color32::from_rgb(254, 226, 226)),
+                            )
+                            .wrap(),
+                        );
+                        if ui.small_button("Fermer").clicked() {
+                            dismiss_error = true;
+                        }
+                    });
+                });
+            ui.add_space(10.0);
+        }
+        if dismiss_error {
+            self.last_sync_error = None;
+        }
+
+        let mut dismiss_warning = false;
+        if let Some(warn) = &self.last_sync_warning {
+            Frame::new()
+                .fill(Color32::from_rgb(52, 42, 16))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(202, 160, 40)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Synchronisation partielle :")
+                                .strong()
+                                .color(Color32::from_rgb(250, 214, 120)),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(warn).color(Color32::from_rgb(254, 243, 199)),
+                            )
+                            .wrap(),
+                        );
+                        if ui.small_button("Fermer").clicked() {
+                            dismiss_warning = true;
+                        }
+                    });
+                });
+            ui.add_space(10.0);
+        }
+        if dismiss_warning {
+            self.last_sync_warning = None;
+        }
+
+        if self.inbox.is_empty() {
+            ui.add_space(24.0);
+            if self.is_syncing {
+                ui.vertical_centered(|ui| {
+                    ui.spinner();
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Chargement de la boîte...")
+                            .size(14.0)
+                            .color(Color32::from_rgb(148, 160, 184)),
+                    );
+                });
+            } else if self.accounts.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("Aucune boîte configurée.")
+                            .size(15.0)
+                            .color(Color32::from_rgb(148, 160, 184)),
+                    );
+                    ui.add_space(10.0);
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Ajouter un compte").size(15.0))
+                                .min_size(egui::vec2(200.0, 44.0)),
+                        )
+                        .clicked()
+                    {
+                        self.page = Page::Accounts;
+                    }
+                });
+            } else {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("Aucun message. Touche « Actualiser » pour recharger.")
+                            .size(14.0)
+                            .color(Color32::from_rgb(148, 160, 184)),
+                    );
+                });
+            }
+            return;
+        }
+
+        egui::ScrollArea::vertical()
+            .id_salt("inbox_list_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut opened: Option<usize> = None;
+                for (idx, mail) in self.inbox.iter().enumerate() {
+                    let subject = if mail.parsed.subject.trim().is_empty() {
+                        "(Sans objet)"
+                    } else {
+                        mail.parsed.subject.as_str()
+                    };
+                    let sender = sender_name(&mail.parsed.from);
+                    let sender = if sender.is_empty() {
+                        "Expéditeur inconnu".to_string()
+                    } else {
+                        sender
+                    };
+                    let preview = preview_of(&mail.parsed.text_body, 140);
+
+                    let row = Frame::new()
+                        .inner_margin(Margin::symmetric(2, 11))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                avatar(ui, &sender, 40.0);
+                                let w = ui.available_width();
+                                ui.vertical(|ui| {
+                                    ui.set_width(w);
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.horizontal(|ui| {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(short_date(&mail.parsed.date))
+                                                        .size(11.5)
+                                                        .color(pal::TEXT_DIM),
+                                                );
+                                                if mail.parsed.attachments_count > 0 {
+                                                    ui.label(
+                                                        RichText::new("PJ")
+                                                            .size(10.5)
+                                                            .strong()
+                                                            .color(pal::ACCENT),
+                                                    );
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&sender)
+                                                                    .size(15.0)
+                                                                    .strong()
+                                                                    .color(pal::TEXT),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(subject)
+                                                .size(14.0)
+                                                .color(Color32::from_rgb(208, 214, 228)),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if !preview.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(preview)
+                                                    .size(13.0)
+                                                    .color(pal::TEXT_FAINT),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                });
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+
+                    if row.is_pointer_button_down_on() {
+                        ui.painter()
+                            .rect_filled(row.rect, 0.0, Color32::from_white_alpha(10));
+                    } else if row.hovered() {
+                        ui.painter()
+                            .rect_filled(row.rect, 0.0, Color32::from_white_alpha(5));
+                    }
+                    if row.clicked() {
+                        opened = Some(idx);
+                    }
+                    ui.add(egui::Separator::default().spacing(0.0));
+                }
+
+                if let Some(idx) = opened {
+                    self.selected_mail = idx;
+                    self.inbox_images_dirty = true;
+                    self.show_raw_in_inbox = false;
+                    self.page = Page::Message;
+                }
+            });
+    }
+
+    fn render_compose(&mut self, ui: &mut egui::Ui) {
+        let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            self.add_attachment_from_path(file.path());
+        }
+
+        egui::ScrollArea::vertical()
+            .id_salt("compose_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if let Some(err) = self.compose_error.clone() {
+                    Frame::new()
+                        .fill(Color32::from_rgb(58, 28, 32))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(160, 70, 78)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(egui::Label::new(
+                                RichText::new(err).color(Color32::from_rgb(254, 226, 226)),
+                            ));
+                        });
+                    ui.add_space(8.0);
+                }
+
+                let label = |ui: &mut egui::Ui, text: &str| {
+                    ui.label(RichText::new(text).size(12.0).color(pal::TEXT_DIM));
+                };
+                label(ui, "À");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.compose.to).desired_width(f32::INFINITY),
+                );
+                ui.add_space(4.0);
+                label(ui, "Objet");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.compose.subject)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(4.0);
+                label(ui, "Message");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.compose.body)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(12),
+                );
+
+                ui.add_space(10.0);
+                let total: usize = self.compose.attachments.iter().map(|a| a.bytes.len()).sum();
+                label(
+                    ui,
+                    &format!(
+                        "Pièces jointes ({}) · {}",
+                        self.compose.attachments.len(),
+                        human_size(total)
+                    ),
+                );
+                let mut remove: Option<usize> = None;
+                for (i, att) in self.compose.attachments.iter().enumerate() {
+                    Frame::new()
+                        .fill(pal::SURFACE)
+                        .stroke(Stroke::new(1.0, pal::HAIRLINE))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("Retirer").clicked() {
+                                            remove = Some(i);
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&att.filename)
+                                                                .size(14.0)
+                                                                .color(Color32::from_rgb(
+                                                                    226, 232, 245,
+                                                                )),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} · {}",
+                                                            att.mime_type,
+                                                            human_size(att.bytes.len())
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(pal::TEXT_DIM),
+                                                    );
+                                                });
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+                if let Some(i) = remove {
+                    self.compose.attachments.remove(i);
+                }
+
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Joindre un fichier").size(14.0))
+                            .min_size(egui::vec2(ui.available_width(), 44.0)),
+                    )
+                    .clicked()
+                {
+                    self.pick_attachments();
+                }
+                ui.add_space(4.0);
+                ui.collapsing("Saisir un chemin de fichier", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.attach_path_input)
+                            .hint_text("~/Téléchargements/document.pdf")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new("Ajouter")
+                                .min_size(egui::vec2(ui.available_width(), 40.0)),
+                        )
+                        .clicked()
+                    {
+                        self.add_attachment_from_typed_path();
+                    }
+                });
+
+                if self.is_sending {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Envoi en cours...");
+                    });
+                }
+                ui.add_space(24.0);
+            });
+    }
+
+    fn render_message(&mut self, ui: &mut egui::Ui) {
+        let Some(current) = self.inbox.get(self.selected_mail).cloned() else {
+            self.page = Page::Inbox;
+            return;
+        };
+
+        if self.confirm_delete {
+            Frame::new()
+                .fill(Color32::from_rgb(58, 28, 32))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(160, 70, 78)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Supprimer ce message ?")
+                            .size(15.0)
+                            .strong()
+                            .color(Color32::from_rgb(254, 226, 226)),
+                    );
+                    ui.add(egui::Label::new(
+                        RichText::new(
+                            "Il sera déplacé vers la Corbeille du serveur, ou supprimé définitivement si le compte n'en a pas.",
+                        )
+                        .size(12.5)
+                        .color(Color32::from_rgb(240, 200, 204)),
+                    ));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 8.0) / 2.0;
+                        if ui
+                            .add(egui::Button::new("Annuler").min_size(egui::vec2(w, 40.0)))
+                            .clicked()
+                        {
+                            self.confirm_delete = false;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Supprimer").strong().color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(170, 52, 62))
+                                .min_size(egui::vec2(w, 40.0)),
+                            )
+                            .clicked()
+                        {
+                            self.start_delete();
+                        }
+                    });
+                });
+            ui.add_space(8.0);
+        }
+
+        egui::ScrollArea::vertical()
+            .id_salt(("message_scroll", self.selected_mail))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let subject = if current.parsed.subject.trim().is_empty() {
+                    "(Sans objet)"
+                } else {
+                    current.parsed.subject.as_str()
+                };
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(
+                    RichText::new(subject).size(21.0).color(pal::TEXT),
+                ));
+                ui.add_space(10.0);
+
+                let sender = sender_name(&current.parsed.from);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    avatar(ui, &sender, 42.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.add(egui::Label::new(
+                            RichText::new(&sender).size(15.0).strong().color(pal::TEXT),
+                        ));
+                        if !current.parsed.from_email.is_empty() {
+                            ui.add(egui::Label::new(
+                                RichText::new(&current.parsed.from_email)
+                                    .size(12.5)
+                                    .color(pal::TEXT_DIM),
+                            ));
+                        }
+                        if !current.parsed.to.is_empty() {
+                            ui.add(egui::Label::new(
+                                RichText::new(format!("À : {}", current.parsed.to))
+                                    .size(12.0)
+                                    .color(pal::TEXT_FAINT),
+                            ));
+                        }
+                        if !current.parsed.date.is_empty() {
+                            ui.label(
+                                RichText::new(long_date(&current.parsed.date))
+                                    .size(12.0)
+                                    .color(pal::TEXT_FAINT),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                ui.add(egui::Separator::default().spacing(0.0));
+                ui.add_space(12.0);
+
+                if self.show_raw_in_inbox {
+                    let (shown, truncated) = truncate_chars(&current.raw_text, 150_000);
+                    ui.add(egui::Label::new(
+                        RichText::new(shown)
+                            .monospace()
+                            .size(12.0)
+                            .color(pal::TEXT),
+                    ));
+                    if truncated {
+                        ui.label(
+                            RichText::new(
+                                "… source tronquée à l'affichage (pièces jointes encodées).",
+                            )
+                            .size(12.0)
+                            .color(Color32::from_rgb(250, 204, 21)),
+                        );
+                    }
+                } else {
+                    let view = std::mem::take(&mut self.inbox_view);
+                    self.render_body(ui, &view, &current.parsed.text_body);
+                    self.render_attachments(ui, &view);
+                    self.inbox_view = view;
+                }
+                ui.add_space(24.0);
+            });
+    }
+
+    fn render_inspector(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("inspector_page")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!(
+                            "EN-TÊTES DÉCODÉS · {} pièce(s) jointe(s)",
+                            self.parsed.attachments_count
+                        ))
+                        .size(11.5)
+                        .strong()
+                        .color(pal::TEXT_DIM),
+                    );
+                    ui.add_space(6.0);
+                    for (label, value) in [
+                        ("De", self.parsed.from.as_str()),
+                        ("À", self.parsed.to.as_str()),
+                        ("Date", self.parsed.date.as_str()),
+                        ("Sujet", self.parsed.subject.as_str()),
+                    ] {
+                        ui.add(egui::Label::new(
+                            RichText::new(format!("{label} : {value}"))
+                                .size(13.5)
+                                .color(Color32::from_rgb(212, 220, 236)),
+                        ));
+                    }
+                });
+                ui.add_space(10.0);
+
+                card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("MESSAGE BRUT (.EML)")
+                                .size(11.5)
+                                .strong()
+                                .color(pal::TEXT_DIM),
+                        );
+                        if ui.button("Ouvrir .eml").clicked() {
+                            self.open_single_eml_in_inspector();
+                        }
+                        if ui.button("Analyser").clicked() {
+                            self.analyze_current();
+                        }
+                    });
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("raw_scroll")
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::multiline(&mut self.raw_input)
+                                    .code_editor()
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(8),
+                            );
+                            if resp.changed() {
+                                self.inspector_raw_bytes = self.raw_input.as_bytes().to_vec();
+                                self.parsed = inspect_email(&self.inspector_raw_bytes);
+                                self.status =
+                                    "Mis à jour (touche « Analyser » pour les images)".to_string();
+                                self.is_error = false;
+                            }
+                        });
+                });
+                ui.add_space(10.0);
+
+                card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("APERÇU")
+                                .size(11.5)
+                                .strong()
+                                .color(pal::TEXT_DIM),
+                        );
+                        if ui.button("Ouvrir dans le navigateur").clicked() {
+                            let raw = self.inspector_raw_bytes.clone();
+                            self.open_html_in_browser(&raw);
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let view = std::mem::take(&mut self.inspector_view);
+                    let text = self.parsed.text_body.clone();
+                    self.render_body(ui, &view, &text);
+                    self.render_attachments(ui, &view);
+                    self.inspector_view = view;
+                });
+                ui.add_space(24.0);
+            });
+    }
+
+    fn render_accounts(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("accounts_page")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.render_accounts_inner(ui);
+                ui.add_space(24.0);
+            });
+    }
+
+    fn render_accounts_inner(&mut self, ui: &mut egui::Ui) {
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("PRÉRÉGLAGES FOURNISSEURS")
+                        .size(11.5)
+                        .strong()
+                        .color(pal::TEXT_DIM),
+                );
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new(format!("Sauvegarde : {}", config_path().display()))
+                        .size(11.5)
+                        .color(pal::TEXT_DIM),
+                );
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                for preset in ProviderPreset::all() {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(preset.label()).strong().size(13.0))
+                                .min_size(egui::vec2(118.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        self.apply_preset(preset);
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Exporter config").size(13.0))
+                            .min_size(egui::vec2(130.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    self.export_accounts_config();
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Importer config").size(13.0))
+                            .min_size(egui::vec2(130.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    self.import_accounts_config();
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
+        {
+            card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("COMPTES CONFIGURÉS")
+                        .size(11.5)
+                        .strong()
+                        .color(pal::TEXT_DIM),
+                );
+                ui.add_space(8.0);
+
+                if self.accounts.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "Aucun compte enregistré. Choisis un préréglage ci-dessus, saisis tes identifiants puis clique sur « Enregistrer ».",
+                        )
+                        .color(Color32::from_rgb(148, 160, 184)),
+                    );
+                    return;
+                }
+
+                ui.scope(|ui| {
+                    let mut chosen_index = None;
+                    for (idx, acc) in self.accounts.iter().enumerate() {
+                        let selected = idx == self.selected_account;
+                        let resp = Frame::new()
+                            .fill(if selected {
+                                Color32::from_rgb(36, 48, 72)
+                            } else {
+                                Color32::from_rgb(20, 24, 33)
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if selected {
+                                    Color32::from_rgb(96, 136, 214)
+                                } else {
+                                    Color32::from_rgb(38, 45, 58)
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(&acc.email)
+                                        .size(13.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(238, 243, 252)),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} · IMAP {}:{} · SMTP {}:{}",
+                                        acc.provider_name,
+                                        acc.imap_host,
+                                        acc.imap_port,
+                                        acc.smtp_host,
+                                        acc.smtp_port
+                                    ))
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(148, 160, 184)),
+                                );
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+
+                        if resp.clicked() {
+                            chosen_index = Some(idx);
+                        }
+                        ui.add_space(6.0);
+                    }
+
+                    if let Some(idx) = chosen_index {
+                        self.selected_account = idx;
+                        self.draft = self.accounts[idx].clone();
+                        let _ = self.persist_config();
+                        self.status = format!("Compte {} sélectionné", self.draft.email);
+                        self.is_error = false;
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
+            card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("PARAMÈTRES DU COMPTE")
+                        .size(11.5)
+                        .strong()
+                        .color(pal::TEXT_DIM),
+                );
+                ui.add_space(8.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Enregistrer & Synchroniser").strong().size(13.0),
+                            )
+                            .fill(Color32::from_rgb(38, 86, 68))
+                            .min_size(egui::vec2(188.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        self.save_draft_account();
+                        if !self.is_error {
+                            self.all_accounts_mode = false;
+                            self.page = Page::Inbox;
+                            self.start_imap_sync();
+                        }
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Enregistrer seul").size(13.0))
+                                .min_size(egui::vec2(128.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        self.save_draft_account();
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Nouveau").size(13.0))
+                                .min_size(egui::vec2(88.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        self.draft = AccountConfig::from_preset(ProviderPreset::Gmail);
+                        self.status = "Nouveau brouillon de compte".to_string();
+                        self.is_error = false;
+                    }
+
+                    if ui
+                        .add_enabled(
+                            !self.accounts.is_empty(),
+                            egui::Button::new(
+                                RichText::new("Supprimer")
+                                    .size(13.0)
+                                    .color(Color32::from_rgb(248, 113, 113)),
+                            )
+                            .min_size(egui::vec2(96.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        self.delete_selected_account();
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                ui.scope(|ui| {
+                    ui.style_mut().spacing.text_edit_width = ui.available_width().max(120.0);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.label("Fournisseur :");
+                    ui.text_edit_singleline(&mut self.draft.provider_name);
+                    ui.end_row();
+
+                    let prev_email = self.draft.email.clone();
+                    ui.label("Adresse e-mail :");
+                    let email_resp = ui.text_edit_singleline(&mut self.draft.email);
+                    if email_resp.changed()
+                        && (self.draft.username.is_empty()
+                            || self.draft.username == prev_email
+                            || self.draft.username.starts_with("utilisateur@"))
+                    {
+                        self.draft.username = self.draft.email.clone();
+                    }
+                    ui.end_row();
+
+                    ui.label("Utilisateur :");
+                    ui.text_edit_singleline(&mut self.draft.username);
+                    ui.end_row();
+
+                    ui.label("Mot de passe :");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.password)
+                                .password(!self.show_password)
+                                .desired_width((ui.available_width() - 90.0).max(80.0)),
+                        );
+                        if ui
+                            .button(if self.show_password {
+                                "Masquer"
+                            } else {
+                                "Voir"
+                            })
+                            .clicked()
+                        {
+                            self.show_password = !self.show_password;
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Serveur IMAP :");
+                    ui.text_edit_singleline(&mut self.draft.imap_host);
+                    ui.end_row();
+
+                    ui.label("Port / Sécurité IMAP :");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.imap_port)
+                                .desired_width(72.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.imap_security)
+                                .desired_width(ui.available_width().max(60.0)),
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label("Serveur SMTP :");
+                    ui.text_edit_singleline(&mut self.draft.smtp_host);
+                    ui.end_row();
+
+                    ui.label("Port / Sécurité SMTP :");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.smtp_port)
+                                .desired_width(72.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.smtp_security)
+                                .desired_width(ui.available_width().max(60.0)),
+                        );
+                    });
+                    ui.end_row();
+                });
+            });
+        }
+    }
+}
+
+impl eframe::App for MailInspectorApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.update_zoom(ui.ctx());
+        self.vk_begin_frame(&ui.ctx().clone());
+        self.apply_theme(ui.ctx());
+        self.poll_imap_sync(ui.ctx());
+        self.poll_bg_check(ui.ctx());
+        if self.poll_interval_secs > 0 && !self.accounts.is_empty() {
+            let interval = Duration::from_secs(self.poll_interval_secs);
+            let elapsed = self.last_auto_check.elapsed();
+            if elapsed >= interval {
+                self.last_auto_check = Instant::now();
+                if self.page == Page::Inbox && !self.is_syncing {
+                    self.start_imap_sync();
+                    self.start_bg_check(true);
+                } else {
+                    self.start_bg_check(self.is_syncing);
+                }
+            } else {
+                let remaining = interval - elapsed;
+                ui.ctx().request_repaint_after(remaining);
+            }
+        }
+        self.poll_remote_images(ui.ctx());
+        self.poll_background_ops(ui.ctx());
+        self.ensure_images_loaded(ui.ctx());
+
+        if self.vk_visible && self.vk_enabled() {
+            let ctx = ui.ctx().clone();
+            let panel = egui::Panel::bottom("virtual_keyboard")
+                .frame(
+                    Frame::new()
+                        .fill(pal::SURFACE)
+                        .inner_margin(Margin::symmetric(6, 8)),
+                )
+                .show(ui, |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    if let Some(action) = vkeyboard::show(ui, self.vk_layer) {
+                        self.vk_handle(&ctx, action);
+                    }
+                });
+            self.vk_rect = panel.response.rect;
+        } else {
+            self.vk_rect = egui::Rect::NOTHING;
+        }
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(pal::BG)
+                    .inner_margin(Margin::symmetric(12, 6)),
+            )
+            .show(ui, |ui| {
+                ui.style_mut().interaction.selectable_labels = false;
+
+                self.render_topbar(ui);
+                ui.add_space(4.0);
+
+                match self.page {
+                    Page::Inbox => self.render_inbox(ui),
+                    Page::Message => self.render_message(ui),
+                    Page::Compose => self.render_compose(ui),
+                    Page::PdfViewer => self.render_pdf_viewer(ui),
+                    Page::ImageViewer => self.render_image_viewer(ui),
+                    Page::Inspector => self.render_inspector(ui),
+                    Page::Accounts => self.render_accounts(ui),
+                }
+            });
+
+        if let Some((msg, shown_at)) = &self.toast_message {
+            if shown_at.elapsed() < Duration::from_secs(6) {
+                egui::Area::new(egui::Id::unique("new_mail_toast"))
+                    .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 14.0))
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.label(RichText::new(msg).strong().color(pal::TEXT));
+                        });
+                    });
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            } else {
+                self.toast_message = None;
+            }
+        }
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let fullscreen = wants_fullscreen(
+        std::env::var_os("GRID_UNIT_PX").is_some(),
+        std::env::var("MAIL_RUST_FULLSCREEN").ok().as_deref(),
+    );
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([400.0, 800.0])
+        .with_min_inner_size([300.0, 420.0])
+        .with_app_id("mail-rust");
+    if fullscreen {
+        viewport = viewport.with_fullscreen(true).with_decorations(false);
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "UTmail",
+        options,
+        Box::new(|_cc| {
+            let mut app = MailInspectorApp::default();
+            if !app.accounts.is_empty() && app.page == Page::Inbox {
+                app.start_imap_sync();
+                if app.poll_interval_secs > 0 {
+                    app.start_bg_check(true);
+                }
+            }
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_filename_blocks_path_tricks() {
+        assert_eq!(sanitize_filename("../../etc/passwd"), "_.._etc_passwd");
+        assert_eq!(sanitize_filename("a\\b:c*d.pdf"), "a_b_c_d.pdf");
+        assert_eq!(sanitize_filename("   "), "piece_jointe");
+        assert_eq!(sanitize_filename(".bashrc"), "bashrc");
+        assert_eq!(sanitize_filename("Reçu été.pdf"), "Reçu été.pdf");
+    }
+
+    #[test]
+    fn unique_path_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("proton_rust_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p1 = unique_path(&dir, "doc.pdf");
+        fs::write(&p1, b"1").unwrap();
+        let p2 = unique_path(&dir, "doc.pdf");
+        assert_ne!(p1, p2);
+        assert_eq!(p2.file_name().unwrap().to_str().unwrap(), "doc (1).pdf");
+        fs::write(&p2, b"2").unwrap();
+        let p3 = unique_path(&dir, "doc.pdf");
+        assert_eq!(p3.file_name().unwrap().to_str().unwrap(), "doc (2).pdf");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncate_and_size_helpers() {
+        assert_eq!(truncate_chars("abcdef", 3), ("abc", true));
+        assert_eq!(truncate_chars("été", 10), ("été", false));
+        assert_eq!(truncate_chars("ééé", 2), ("éé", true));
+        assert_eq!(human_size(512), "512 o");
+        assert_eq!(human_size(2048), "2.0 Ko");
+        assert_eq!(human_size(3 * 1024 * 1024), "3.0 Mo");
+    }
+
+    #[test]
+    fn auto_zoom_targets_a_400_point_wide_phone_ui() {
+        let z = auto_zoom_for(1080.0, 2220.0, 1.0, false);
+        assert!((z - 2.7).abs() < 0.01, "{z}");
+        assert_eq!(auto_zoom_for(1080.0, 2220.0, 2.75, false), 1.0);
+        let z2 = auto_zoom_for(1080.0, 2220.0, 2.0, false);
+        assert!((z2 - 1.35).abs() < 0.01, "{z2}");
+        assert_eq!(auto_zoom_for(400.0, 800.0, 1.0, false), 1.0);
+        assert_eq!(auto_zoom_for(1920.0, 1080.0, 1.0, false), 1.0);
+        assert_eq!(auto_zoom_for(900.0, 1100.0, 1.0, false), 1.0);
+        assert_eq!(auto_zoom_for(1080.0, 1920.0, 1.0, false), 1.0);
+        assert!(auto_zoom_for(1080.0, 1920.0, 1.0, true) > 2.0);
+        assert!(auto_zoom_for(1700.0, 3500.0, 0.5, true) <= 4.0);
+    }
+
+    #[test]
+    fn attachments_fall_back_to_a_writable_folder_and_never_overwrite() {
+        let root = std::env::temp_dir().join(format!("proton_rust_att_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let blocker = root.join("interdit");
+        fs::write(&blocker, b"fichier").unwrap();
+        let cands = vec![blocker.join("Downloads"), root.join("ok")];
+
+        let p1 = write_attachment_in(&cands, "Ticket de caisse.pdf", b"un").unwrap();
+        assert!(p1.starts_with(root.join("ok")), "{}", p1.display());
+        let p2 = write_attachment_in(&cands, "Ticket de caisse.pdf", b"deux").unwrap();
+        assert_ne!(p1, p2);
+        assert_eq!(fs::read(&p1).unwrap(), b"un");
+        assert_eq!(fs::read(&p2).unwrap(), b"deux");
+
+        let p3 = write_attachment_in(&cands, "../../etc/passwd", b"x").unwrap();
+        assert!(p3.starts_with(root.join("ok")), "{}", p3.display());
+
+        let err =
+            write_attachment_in(&[blocker.join("a"), blocker.join("b")], "x.txt", b"x").unwrap_err();
+        assert!(err.contains(" | "), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fullscreen_is_automatic_on_ubuntu_touch_and_overridable() {
+        assert!(wants_fullscreen(true, None));
+        assert!(!wants_fullscreen(false, None));
+        assert!(wants_fullscreen(false, Some("1")));
+        assert!(wants_fullscreen(false, Some("true")));
+        assert!(!wants_fullscreen(true, Some("0")));
+        assert!(!wants_fullscreen(true, Some(" Non ")));
+        assert!(wants_fullscreen(true, Some("peut-être")));
+    }
+
+    #[test]
+    fn images_prefer_pictures_and_other_files_prefer_documents() {
+        let img = attachment_dirs(true);
+        let doc = attachment_dirs(false);
+        if let (Some(p), Some(d)) = (dirs::picture_dir(), dirs::document_dir()) {
+            let pos = |v: &Vec<PathBuf>, x: &PathBuf| v.iter().position(|e| e == x);
+            if let (Some(pi), Some(di)) = (pos(&img, &p), pos(&img, &d)) {
+                assert!(pi < di, "images : Images avant Documents");
+            }
+            if let (Some(pi), Some(di)) = (pos(&doc, &p), pos(&doc, &d)) {
+                assert!(di < pi, "autres : Documents avant Images");
+            }
+        }
+        assert!(img.last().is_some() && doc.last().is_some());
+    }
+
+    #[test]
+    fn system_keyboard_is_preferred_under_phosh() {
+        assert!(default_vk_mode(Some("Phosh:GNOME")) == VkMode::Never);
+        assert!(default_vk_mode(Some("phosh")) == VkMode::Never);
+        assert!(default_vk_mode(Some("GNOME")) == VkMode::Auto);
+        assert!(default_vk_mode(Some("Lomiri")) == VkMode::Auto);
+        assert!(default_vk_mode(None) == VkMode::Auto);
+    }
+
+    #[test]
+    fn register_known_mails_seeds_silently_then_notifies_per_account() {
+        let mut seen = HashSet::new();
+        let mut keys = HashSet::new();
+
+        let first_empty = register_known_mails(&mut seen, &mut keys, "A@Example.com", &[]);
+        assert!(first_empty.is_empty());
+
+        let first_mail = register_known_mails(
+            &mut seen,
+            &mut keys,
+            "a@example.com",
+            &[("uid:1".to_string(), "Hello".to_string())],
+        );
+        assert_eq!(first_mail, vec!["Hello"]);
+
+        let b_seed = register_known_mails(
+            &mut seen,
+            &mut keys,
+            "b@example.com",
+            &[("uid:1".to_string(), "Ancien".to_string())],
+        );
+        assert!(b_seed.is_empty());
+
+        let b_new = register_known_mails(
+            &mut seen,
+            &mut keys,
+            "b@example.com",
+            &[
+                ("uid:1".to_string(), "Ancien".to_string()),
+                ("uid:2".to_string(), "Nouveau B".to_string()),
+            ],
+        );
+        assert_eq!(b_new, vec!["Nouveau B"]);
+    }
+
+    #[test]
+    fn postal_notification_helpers_format_ids_paths_and_gvariant() {
+        assert_eq!(
+            dbus_escape_path_segment("mon-app.mon-identifiant"),
+            "mon_2dapp_2emon_2didentifiant"
+        );
+        assert_eq!(dbus_escape_path_segment("utmail_test"), "utmail_5ftest");
+        assert_eq!(
+            parse_ubuntu_touch_app_id("mon-app.mon-identifiant_mon-app_0.1.1"),
+            Some((
+                "mon-app.mon-identifiant".to_string(),
+                "mon-app".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_ubuntu_touch_app_id("pkg_hook"),
+            Some(("pkg".to_string(), "hook".to_string()))
+        );
+        assert_eq!(parse_ubuntu_touch_app_id("seul"), None);
+        assert_eq!(parse_ubuntu_touch_app_id("_hook"), None);
+        assert_eq!(
+            gvariant_str("Objet : \"test\" • été\x00ok"),
+            "\"Objet : \\\"test\\\" • été ok\""
+        );
+    }
+}

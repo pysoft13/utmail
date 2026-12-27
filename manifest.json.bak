@@ -1,0 +1,15 @@
+{
+  "name": "mon-app.mon-identifiant",
+  "description": "Description courte de l'application",
+  "architecture": "@CLICK_ARCH@",
+  "title": "Mon App",
+  "hooks": {
+    "mon-app": {
+      "apparmor": "mon-app.apparmor",
+      "desktop": "mon-app.desktop"
+    }
+  },
+  "version": "0.1.1",
+  "maintainer": "Votre Nom <vous@example.com>",
+  "framework": "@CLICK_FRAMEWORK@"
+}

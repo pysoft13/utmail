@@ -1,0 +1,635 @@
+[94mClickable v8.10.0[0m
+[94mLoading config file /home/thierry/projets/ubuntu_touch/proton_rust/clickable.yaml[0m
+[94mArchitecture set to "amd64" because of desktop mode.[0m
+[94mSkipping nvidia driver detection.[0m
+[94mApp config value clickable_minimum_required: 8.3.0[0m
+[94mApp config value arch: amd64[0m
+[94mApp config value restrict_arch_env: None[0m
+[94mApp config value restrict_arch: None[0m
+[94mApp config value arch_triplet: x86_64-linux-gnu[0m
+[94mApp config value arch_rust: x86_64-unknown-linux-gnu[0m
+[94mApp config value builder: rust[0m
+[94mApp config value postmake: None[0m
+[94mApp config value prebuild: None[0m
+[94mApp config value build: None[0m
+[94mApp config value postbuild: None[0m
+[94mApp config value launch: None[0m
+[94mApp config value build_dir: /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app[0m
+[94mApp config value build_home: /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/.clickable/home[0m
+[94mApp config value src_dir: /home/thierry/projets/ubuntu_touch/proton_rust[0m
+[94mApp config value root_dir: /home/thierry/projets/ubuntu_touch/proton_rust[0m
+[94mApp config value kill: proton_rust[0m
+[94mApp config value scripts: {}[0m
+[94mApp config value default: [][0m
+[94mApp config value dependencies_host: [][0m
+[94mApp config value dependencies_target: [][0m
+[94mApp config value dependencies_ppa: [][0m
+[94mApp config value install_lib: [][0m
+[94mApp config value install_bin: [][0m
+[94mApp config value install_qml: [][0m
+[94mApp config value install_root_data: ['/home/thierry/projets/ubuntu_touch/proton_rust/manifest.json', '/home/thierry/projets/ubuntu_touch/proton_rust/mon-app.apparmor', '/home/thierry/projets/ubuntu_touch/proton_rust/mon-app.desktop', '/home/thierry/projets/ubuntu_touch/proton_rust/assets'][0m
+[94mApp config value install_data: {}[0m
+[94mApp config value app_lib_dir: /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu[0m
+[94mApp config value app_bin_dir: /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu/bin[0m
+[94mApp config value app_qml_dir: /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu[0m
+[94mApp config value ignore: ['.git', '.bzr', '.clickable', '.gitlab-ci.yml', 'build', '.gitignore', '.bzrignore'][0m
+[94mApp config value make_jobs: 8[0m
+[94mApp config value gopath: /home/thierry/.clickable/go[0m
+[94mApp config value cargo_home: /home/thierry/.clickable/cargo[0m
+[94mApp config value docker_image: docker.io/clickable/amd64-ut24.04-1.x-amd64[0m
+[94mApp config value build_args: [][0m
+[94mApp config value env_vars: {}[0m
+[94mApp config value env_env_vars: {}[0m
+[94mApp config value make_args: ['-j8'][0m
+[94mApp config value libraries: {}[0m
+[94mApp config value test: None[0m
+[94mApp config value install_dir: /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install[0m
+[94mApp config value image_setup: {}[0m
+[94mApp config value qt_version: 5.12[0m
+[94mApp config value rust_channel: 1.100.1[0m
+[94mApp config value framework: ubuntu-touch-24.04-1.x[0m
+[94mApp config value framework_base: 24.04-1.x[0m
+[94mApp config value apparmor_policy: 2404.1[0m
+[94mApp config value always_clean: False[0m
+[94mApp config value skip_review: False[0m
+[94mApp config value ignore_review_warnings: None[0m
+[94mApp config value ignore_review_errors: None[0m
+[94mApp config value is_app: True[0m
+[94mFound cached container[0m
+[94mCaching cargo related files in /home/thierry/.clickable/cargo[0m
+[92mBuilding app[0m
+[94mChecking dependencies and image setup[0m
+[94mImage already set up[0m
+[94mUsing docker container "docker.io/clickable/amd64-ut24.04-1.x-amd64-37186e3a-ca4e-43e4-8f3a-1fe3a9b606d9"[0m
+[94mComplete command to run:
+docker run -v /home/thierry/.clickable/cargo/registry:/opt/rust/cargo/registry:Z -v /home/thierry/.clickable/cargo/git:/opt/rust/cargo/git:Z -v /home/thierry/.clickable/cargo/.package-cache:/opt/rust/cargo/.package-cache:Z -v /home/thierry/projets/ubuntu_touch/proton_rust:/home/thierry/projets/ubuntu_touch/proton_rust:Z -e GOPATH="/home/thierry/.clickable/go" -e SDK_FRAMEWORK="ubuntu-touch-24.04-1.x" -e CLICK_FRAMEWORK="ubuntu-touch-24.04-1.x" -e CLICK_FRAMEWORK_BASE="24.04-1.x" -e APPARMOR_POLICY="2404.1" -e QT_VERSION="5.12" -e ARCH="amd64" -e ARCH_TRIPLET="x86_64-linux-gnu" -e ARCH_RUST="x86_64-unknown-linux-gnu" -e NUM_PROCS="8" -e ROOT="/home/thierry/projets/ubuntu_touch/proton_rust" -e BUILD_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app" -e SRC_DIR="/home/thierry/projets/ubuntu_touch/proton_rust" -e INSTALL_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install" -e CLICK_LD_LIBRARY_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu" -e CLICK_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu/bin" -e CLICK_QML2_IMPORT_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu" -e HOME="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/.clickable/home" 
+                --user 1000  -w /home/thierry/projets/ubuntu_touch/proton_rust --rm  
+                -i docker.io/clickable/amd64-ut24.04-1.x-amd64-37186e3a-ca4e-43e4-8f3a-1fe3a9b606d9 bash -c "set -Eeou pipefail
+trap "exit" SIGINT
+trap "exit" SIGTERM
+execute() {
+cargo +1.100.1 install --target x86_64-unknown-linux-gnu --target-dir /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app --locked --root /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu --path /home/thierry/projets/ubuntu_touch/proton_rust --verbose
+}
+execute &
+bg_pid=$!
+wait $bg_pid
+exit $?"[0m
+  Installing proton_rust v0.5.0 (/home/thierry/projets/ubuntu_touch/proton_rust)
+warning: failed to save last-use data
+This may prevent cargo from accurately tracking what is being used in its global cache. This information is used for automatically removing unused data in the cache.
+
+unable to open database file: /opt/rust/cargo/.global-cache
+
+Caused by:
+  Error code 14: unable to open database file
+    Updating crates.io index
+       Fresh cfg-if v1.0.5
+       Fresh smallvec v1.16.6
+       Fresh log v0.4.35
+       Fresh bitflags v2.13.2
+       Fresh once_cell v1.21.4
+       Fresh pkg-config v0.3.34
+       Fresh shlex v2.0.1
+       Fresh find-msvc-tools v0.1.18
+       Fresh libc v0.2.191
+       Fresh autocfg v1.5.2
+       Fresh stable_deref_trait v1.2.1
+       Fresh linux-raw-sys v0.12.1
+       Fresh syn v2.0.119
+       Fresh jobserver v0.1.36
+       Fresh libloading v0.8.9
+       Fresh pin-project-lite v0.2.19
+       Fresh foldhash v0.2.0
+       Fresh cc v1.14.0
+       Fresh synstructure v0.14.0
+       Fresh rustix v1.1.6
+       Fresh dlib v0.5.3
+       Fresh serde_derive v1.0.230
+       Fresh bytemuck_derive v1.12.1
+       Fresh zerofrom-derive v0.1.8
+       Fresh yoke-derive v0.8.4
+       Fresh bytemuck v1.25.2
+       Fresh zerovec-derive v0.11.7
+       Fresh zerofrom v0.1.8
+       Fresh wayland-sys v0.31.11
+       Fresh serde_core v1.0.230
+       Fresh displaydoc v0.2.7
+       Fresh yoke v0.8.4
+       Fresh unicode-ident v1.0.27
+       Fresh libm v0.2.16
+       Fresh polling v3.12.0
+       Fresh zerovec v0.11.9
+       Fresh hashbrown v0.17.2
+       Fresh toml_parser v1.1.7+spec-1.1.0
+       Fresh num-traits v0.2.19
+       Fresh parking v2.2.1
+       Fresh futures-core v0.3.34
+       Fresh downcast-rs v1.2.1
+       Fresh toml_datetime v1.1.3+spec-1.1.0
+       Fresh scoped-tls v1.0.1
+       Fresh tinystr v0.8.5
+       Fresh toml_edit v0.25.21+spec-1.1.0
+       Fresh wayland-backend v0.3.17
+       Fresh quick-xml v0.41.0
+       Fresh enumflags2_derive v0.7.12
+       Fresh thiserror-impl v2.0.21
+       Fresh litemap v0.8.3
+       Fresh slab v0.4.12
+       Fresh utf_types v1.0.0
+       Fresh writeable v0.6.4
+       Fresh wayland-scanner v0.31.11
+       Fresh proc-macro-crate v3.5.0
+       Fresh thiserror v2.0.21
+       Fresh utf8_iter v1.1.0
+       Fresh icu_locale_core v2.4.0
+       Fresh potential_utf v0.1.6
+       Fresh zerotrie v0.2.5
+       Fresh zerocopy-derive v0.8.66
+       Fresh memchr v2.8.4
+       Fresh arrayvec v0.7.9
+       Fresh percent-encoding v2.3.2
+       Fresh icu_provider v2.4.0
+       Fresh zerocopy v0.8.66
+       Fresh zvariant_derive v5.15.1
+       Fresh icu_collections v2.4.0
+       Fresh wayland-client v0.31.15
+       Fresh cfg_aliases v0.2.2
+       Fresh futures-io v0.3.34
+       Fresh icu_normalizer_data v2.4.0
+       Fresh crossbeam-utils v0.8.23
+       Fresh serde v1.0.230
+       Fresh icu_properties_data v2.4.0
+       Fresh event-listener v5.4.2
+       Fresh icu_normalizer v2.4.0
+       Fresh concurrent-queue v2.5.0
+       Fresh icu_properties v2.4.0
+       Fresh static_assertions v1.1.0
+       Fresh event-listener-strategy v0.5.4
+       Fresh proc-macro2 v1.0.107
+       Fresh idna_adapter v1.2.2
+       Fresh futures-lite v2.7.0
+       Fresh tracing-attributes v0.1.32
+       Fresh tracing-core v0.1.37
+       Fresh equivalent v1.0.3
+       Fresh fastrand v2.5.0
+       Fresh scopeguard v1.2.0
+       Fresh phf_generator v0.14.0
+       Fresh idna v1.1.0
+       Fresh quote v1.0.47
+       Fresh tracing v0.1.45
+       Fresh lock_api v0.4.14
+       Fresh parking_lot_core v0.9.12
+       Fresh wayland-protocols v0.32.13
+       Fresh form_urlencoded v1.2.3
+       Fresh version_check v0.9.5
+       Fresh simd-adler32 v0.3.10
+       Fresh url v2.5.9
+       Fresh syn v3.0.10
+       Fresh parking_lot v0.12.5
+       Fresh async-task v4.8.0
+       Fresh adler2 v2.0.1
+       Fresh winnow v1.0.5
+       Fresh indexmap v2.15.0
+       Fresh async-channel v2.5.0
+       Fresh zvariant_utils v4.2.0
+       Fresh enumflags2 v0.7.12
+       Fresh zcheapstr v1.4.0
+       Fresh uuid v1.29.3
+       Fresh endi v1.1.1
+       Fresh atomic-waker v1.1.2
+       Fresh crc32fast v1.5.6
+       Fresh async-io v2.6.0
+       Fresh zvariant v5.15.1
+       Fresh miniz_oxide v0.9.1
+       Fresh errno v0.3.15
+       Fresh siphasher v1.0.5
+       Fresh async-lock v3.5.0
+       Fresh piper v0.2.5
+       Fresh zbus_names v4.3.5
+       Fresh signal-hook-registry v1.4.9
+       Fresh phf_shared v0.14.0
+       Fresh flate2 v1.1.11
+       Fresh raw-window-handle v0.6.2
+       Fresh miniz_oxide v0.8.9
+       Fresh fdeflate v0.3.7
+       Fresh blocking v1.7.0
+       Fresh async-signal v0.2.15
+       Fresh phf_macros v0.14.0
+       Fresh font-types v0.12.7
+       Fresh zeroize v1.9.2
+       Fresh png v0.18.1
+       Fresh zbus_macros v5.19.0
+       Fresh async-executor v1.14.1
+       Fresh phf v0.14.0
+       Fresh read-fonts v0.46.0
+       Fresh async-process v2.6.0
+       Fresh wayland-protocols-wlr v0.3.12
+       Fresh async-broadcast v0.7.2
+       Fresh polycool v0.4.0
+       Fresh ordered-stream v0.2.0
+       Fresh serde_repr v0.1.21
+       Fresh async-trait v0.1.92
+       Fresh async-recursion v1.2.0
+       Fresh memmap2 v0.9.12
+       Fresh linebender_resource_handle v0.1.1
+       Fresh unicode-width v0.2.3
+       Fresh hex v0.4.3
+       Fresh zbus v5.19.0
+       Fresh kurbo v0.13.1
+       Fresh rustls-pki-types v1.16.0
+       Fresh euclid v0.22.14
+       Fresh color v0.3.3
+       Fresh thiserror-impl v1.0.69
+       Fresh xcursor v0.3.12
+       Fresh rustc-hash v1.1.0
+       Fresh xkeysym v0.2.1
+       Fresh profiling v1.0.18
+       Fresh linux-raw-sys v0.4.15
+       Fresh cursor-icon v1.2.0
+       Fresh peniko v0.6.1
+       Fresh wayland-cursor v0.31.14
+       Fresh getrandom v0.4.4
+       Fresh naga-types v30.0.2
+       Fresh guillotiere v0.7.0
+       Fresh thiserror v1.0.69
+       Fresh rustix v0.38.44
+       Fresh wayland-csd-frame v0.3.0
+       Fresh zbus_xml v5.2.1
+       Fresh cmake v0.1.58
+       Fresh fearless_simd_macros v0.1.0
+       Fresh bit-vec v0.9.1
+       Fresh fearless_simd v1.3.0
+       Fresh dunce v1.0.5
+       Fresh calloop v0.13.0
+       Fresh ahash v0.8.17
+       Fresh zbus-lockstep-macros v0.5.2
+       Fresh zbus-lockstep v0.5.2
+       Fresh vello_common v0.4.0
+       Fresh bit-set v0.10.0
+       Fresh codespan-reporting v0.13.1
+       Fresh skrifa v0.49.0
+       Fresh accesskit v0.25.2
+       Fresh half v2.7.1
+       Fresh spirv v0.4.0+sdk-1.4.341.0
+       Fresh arrayref v0.3.9
+       Fresh ttf-parser v0.25.1
+       Fresh strict-num v0.1.1
+       Fresh allocator-api2 v0.2.22
+       Fresh untrusted v0.9.0
+       Fresh tiny-skia-path v0.11.4
+       Fresh naga v30.0.2
+       Fresh owned_ttf_parser v0.25.3
+       Fresh hashbrown v0.16.1
+       Fresh glifo v0.5.0
+       Fresh ash v0.38.0+1.3.281
+       Fresh atspi-common v0.13.0
+       Fresh calloop-wayland-source v0.3.0
+       Fresh wgpu-types v30.0.2
+       Fresh emath v0.38.1
+       Fresh gethostname v1.1.0
+       Fresh futures-macro v0.3.34
+       Fresh litrs v1.1.0
+       Fresh itoa v1.0.19
+       Fresh futures-task v0.3.34
+       Fresh presser v0.3.1
+       Fresh as-raw-xcb-connection v1.0.1
+       Fresh new_debug_unreachable v1.0.6
+       Fresh foldhash v0.1.5
+       Fresh x11rb-protocol v0.13.2
+       Fresh ab_glyph_rasterizer v0.1.10
+       Fresh document-features v0.2.12
+       Fresh ab_glyph v0.2.33
+       Fresh gpu-allocator v0.28.0
+       Fresh x11rb v0.13.2
+       Fresh hashbrown v0.15.5
+       Fresh ecolor v0.38.1
+       Fresh futures-util v0.3.34
+       Fresh wgpu-naga-bridge v30.0.2
+       Fresh unicode-general-category v1.1.0
+       Fresh vello_cpu v0.4.0
+       Fresh smithay-client-toolkit v0.19.2
+       Fresh khronos-egl v6.0.0
+       Fresh tiny-skia v0.11.4
+       Fresh harfrust v0.15.0
+       Fresh phf_codegen v0.14.0
+       Fresh string_cache_codegen v0.11.2
+       Fresh ordered-float v5.5.1
+       Fresh epaint_default_fonts v0.38.1
+       Fresh precomputed-hash v0.1.1
+       Fresh fixedbitset v0.5.9
+       Fresh glow v0.17.0
+       Fresh self_cell v1.3.0
+       Fresh unicode-segmentation v1.14.0
+       Fresh renderdoc-sys v1.1.0
+       Fresh unicode-properties v0.1.5
+       Fresh nohash-hasher v0.2.0
+       Fresh petgraph v0.8.3
+       Fresh wgpu-hal v30.0.2
+       Fresh epaint v0.38.1
+       Fresh sctk-adwaita v0.10.1
+       Fresh getrandom v0.3.4
+       Fresh x11-dl v2.21.0
+       Fresh atspi-proxies v0.13.0
+       Fresh accesskit_consumer v0.39.3
+       Fresh xkbcommon-dl v0.4.2
+       Fresh calloop v0.14.5
+       Fresh wayland-protocols-plasma v0.3.12
+       Fresh nom v8.0.0
+       Fresh getrandom v0.2.17
+       Fresh byteorder-lite v0.1.0
+       Fresh rustc-hash v2.1.5
+       Fresh color_quant v1.1.0
+       Fresh pxfm v0.2.2
+       Fresh either v1.19.0
+       Fresh subtle v2.6.1
+       Fresh smol_str v0.2.2
+       Fresh zune-core v0.5.5
+       Fresh weezl v0.1.12
+       Fresh quick-error v2.0.1
+       Fresh dpi v0.1.2
+       Fresh moxcms v0.8.2
+       Fresh zune-jpeg v0.5.17
+       Fresh gif v0.14.2
+       Fresh winit v0.30.13
+       Fresh image-webp v0.2.5
+       Fresh itertools v0.15.0
+       Fresh ring v0.17.14
+       Fresh tree_magic_mini v3.2.2
+       Fresh atspi v0.29.0
+       Fresh accesskit_atspi_common v0.21.2
+       Fresh calloop-wayland-source v0.4.2
+       Fresh rand_core v0.9.5
+       Fresh wgpu-core-deps-windows-linux-android v30.0.2
+       Fresh string_cache v0.11.0
+       Fresh aws-lc-sys v0.48.0
+       Fresh wayland-protocols-misc v0.3.12
+       Fresh wayland-protocols-experimental v20250721.0.1
+       Fresh ppv-lite86 v0.2.21
+       Fresh os_pipe v1.2.4
+       Fresh dtoa v1.0.11
+       Fresh yansi v1.0.1
+       Fresh dtoa-short v0.3.5
+       Fresh web_atoms v0.3.0
+       Fresh aws-lc-rs v1.20.0
+       Fresh smithay-client-toolkit v0.20.0
+       Fresh proc-macro2-diagnostics v0.10.1
+       Fresh rand_chacha v0.9.0
+       Fresh wl-clipboard-rs v0.9.5
+       Fresh accesskit_unix v0.24.2
+       Fresh wgpu-core v30.0.2
+       Fresh egui v0.38.1
+       Fresh image v0.25.10
+       Fresh yeslogic-fontconfig-sys v6.0.2
+       Fresh rustls-webpki v0.102.8
+       Fresh tendril v0.5.1
+       Fresh rustls-pemfile v2.2.0
+       Fresh aho-corasick v1.1.5
+       Fresh derive_more-impl v2.1.1
+       Fresh cssparser-macros v0.7.1
+       Fresh openssl-probe v0.1.6
+       Fresh minimal-lexical v0.2.1
+       Fresh web-time v1.1.0
+       Fresh regex-syntax v0.8.12
+       Fresh bytes v1.12.2
+       Fresh parlance v0.1.2
+       Fresh heck v0.4.1
+       Fresh rustls-native-certs v0.7.3
+       Fresh http v1.6.0
+       Fresh nom v7.1.3
+       Fresh regex-automata v0.4.19
+       Fresh ouroboros_macro v0.18.5
+       Fresh fontique v0.13.0
+       Fresh rustls v0.22.4
+       Fresh arboard v3.7.0
+       Fresh markup5ever v0.40.0
+       Fresh cssparser v0.38.0
+       Fresh derive_more v2.1.1
+       Fresh wgpu v30.0.2
+       Fresh rand v0.9.5
+       Fresh accesskit_winit v0.34.3
+       Fresh httparse v1.10.1
+       Fresh smithay-clipboard v0.7.3
+       Fresh rustls-webpki v0.103.17
+       Fresh type-map v0.5.1
+       Fresh poll-promise v0.3.0
+       Fresh async-fs v2.3.0
+       Fresh async-net v2.0.0
+       Fresh webbrowser v1.2.8
+       Fresh futures-channel v0.3.34
+       Fresh servo_arc v0.5.0
+       Fresh is-docker v0.2.0
+       Fresh base64 v0.23.1
+       Fresh option-ext v0.2.0
+       Fresh simdutf8 v0.1.5
+       Fresh aliasable v0.1.3
+       Fresh sys-locale v0.3.2
+       Fresh unicode-script v0.5.9
+       Fresh ashpd v0.11.1
+       Fresh selectors v0.41.0
+       Fresh ouroboros v0.18.5
+       Fresh encodify v1.0.3
+       Fresh egui_system_font_provider v0.38.1
+       Fresh egui-winit v0.38.1
+       Fresh is-wsl v0.4.0
+       Fresh ureq-proto v0.7.2
+       Fresh dirs-sys v0.5.0
+       Fresh egui-wgpu v0.38.1
+       Fresh rustls v0.23.49
+       Fresh html5ever v0.40.1
+       Fresh rustls-connector v0.19.2
+       Fresh zmij v1.0.23
+       Fresh regex v1.13.2
+       Fresh imap-proto v0.16.7
+       Fresh webpki-roots v1.0.12
+       Fresh getopts v0.2.24
+       Fresh chrono v0.4.46
+       Fresh hashify v0.3.2
+       Fresh ego-tree v0.11.1
+       Fresh urlencoding v2.1.3
+       Fresh bufstream v0.1.4
+       Fresh utf8-zero v0.8.1
+       Fresh base64 v0.22.1
+       Fresh lazy_static v1.5.1
+       Fresh pollster v1.0.3
+       Fresh pollster v0.4.0
+       Fresh mail-parser v1.0.6
+       Fresh scraper v0.29.0
+       Fresh ureq v3.6.0
+       Fresh serde_json v1.0.157
+       Fresh imap v3.0.0-alpha.15
+       Fresh rfd v0.15.4
+       Fresh eframe v0.38.1
+       Fresh dirs v7.0.0
+       Fresh open v5.4.5
+       Fresh proton_rust v0.5.0 (/home/thierry/projets/ubuntu_touch/proton_rust)
+    Finished `release` profile [optimized] target(s) in 1.05s
+  Installing /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu/bin/proton_rust
+   Installed package `proton_rust v0.5.0 (/home/thierry/projets/ubuntu_touch/proton_rust)` (executable `proton_rust`)
+warning: be sure to add `/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu/bin` to your PATH to be able to run the installed binaries
+[94mComplete command to run:
+docker run -v /home/thierry/.clickable/cargo/registry:/opt/rust/cargo/registry:Z -v /home/thierry/.clickable/cargo/git:/opt/rust/cargo/git:Z -v /home/thierry/.clickable/cargo/.package-cache:/opt/rust/cargo/.package-cache:Z -v /home/thierry/projets/ubuntu_touch/proton_rust:/home/thierry/projets/ubuntu_touch/proton_rust:Z -e GOPATH="/home/thierry/.clickable/go" -e SDK_FRAMEWORK="ubuntu-touch-24.04-1.x" -e CLICK_FRAMEWORK="ubuntu-touch-24.04-1.x" -e CLICK_FRAMEWORK_BASE="24.04-1.x" -e APPARMOR_POLICY="2404.1" -e QT_VERSION="5.12" -e ARCH="amd64" -e ARCH_TRIPLET="x86_64-linux-gnu" -e ARCH_RUST="x86_64-unknown-linux-gnu" -e NUM_PROCS="8" -e ROOT="/home/thierry/projets/ubuntu_touch/proton_rust" -e BUILD_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app" -e SRC_DIR="/home/thierry/projets/ubuntu_touch/proton_rust" -e INSTALL_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install" -e CLICK_LD_LIBRARY_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu" -e CLICK_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu/bin" -e CLICK_QML2_IMPORT_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu" -e HOME="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/.clickable/home" 
+                --user 1000  -w /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app --rm  
+                -i docker.io/clickable/amd64-ut24.04-1.x-amd64-37186e3a-ca4e-43e4-8f3a-1fe3a9b606d9 bash -c "set -Eeou pipefail
+trap "exit" SIGINT
+trap "exit" SIGTERM
+execute() {
+find /home/thierry/projets/ubuntu_touch/proton_rust/ -name 'manifest.json' -maxdepth 1 -mindepth 1
+}
+execute &
+bg_pid=$!
+wait $bg_pid
+exit $?"[0m
+[92mInstalling 
+  /home/thierry/projets/ubuntu_touch/proton_rust/manifest.json[0m
+[94mComplete command to run:
+docker run -v /home/thierry/.clickable/cargo/registry:/opt/rust/cargo/registry:Z -v /home/thierry/.clickable/cargo/git:/opt/rust/cargo/git:Z -v /home/thierry/.clickable/cargo/.package-cache:/opt/rust/cargo/.package-cache:Z -v /home/thierry/projets/ubuntu_touch/proton_rust:/home/thierry/projets/ubuntu_touch/proton_rust:Z -e GOPATH="/home/thierry/.clickable/go" -e SDK_FRAMEWORK="ubuntu-touch-24.04-1.x" -e CLICK_FRAMEWORK="ubuntu-touch-24.04-1.x" -e CLICK_FRAMEWORK_BASE="24.04-1.x" -e APPARMOR_POLICY="2404.1" -e QT_VERSION="5.12" -e ARCH="amd64" -e ARCH_TRIPLET="x86_64-linux-gnu" -e ARCH_RUST="x86_64-unknown-linux-gnu" -e NUM_PROCS="8" -e ROOT="/home/thierry/projets/ubuntu_touch/proton_rust" -e BUILD_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app" -e SRC_DIR="/home/thierry/projets/ubuntu_touch/proton_rust" -e INSTALL_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install" -e CLICK_LD_LIBRARY_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu" -e CLICK_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu/bin" -e CLICK_QML2_IMPORT_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu" -e HOME="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/.clickable/home" 
+                --user 1000  -w /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app --rm  
+                -i docker.io/clickable/amd64-ut24.04-1.x-amd64-37186e3a-ca4e-43e4-8f3a-1fe3a9b606d9 bash -c "set -Eeou pipefail
+trap "exit" SIGINT
+trap "exit" SIGTERM
+execute() {
+cp --recursive --no-dereference /home/thierry/projets/ubuntu_touch/proton_rust/manifest.json /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install
+}
+execute &
+bg_pid=$!
+wait $bg_pid
+exit $?"[0m
+[94mComplete command to run:
+docker run -v /home/thierry/.clickable/cargo/registry:/opt/rust/cargo/registry:Z -v /home/thierry/.clickable/cargo/git:/opt/rust/cargo/git:Z -v /home/thierry/.clickable/cargo/.package-cache:/opt/rust/cargo/.package-cache:Z -v /home/thierry/projets/ubuntu_touch/proton_rust:/home/thierry/projets/ubuntu_touch/proton_rust:Z -e GOPATH="/home/thierry/.clickable/go" -e SDK_FRAMEWORK="ubuntu-touch-24.04-1.x" -e CLICK_FRAMEWORK="ubuntu-touch-24.04-1.x" -e CLICK_FRAMEWORK_BASE="24.04-1.x" -e APPARMOR_POLICY="2404.1" -e QT_VERSION="5.12" -e ARCH="amd64" -e ARCH_TRIPLET="x86_64-linux-gnu" -e ARCH_RUST="x86_64-unknown-linux-gnu" -e NUM_PROCS="8" -e ROOT="/home/thierry/projets/ubuntu_touch/proton_rust" -e BUILD_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app" -e SRC_DIR="/home/thierry/projets/ubuntu_touch/proton_rust" -e INSTALL_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install" -e CLICK_LD_LIBRARY_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu" -e CLICK_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu/bin" -e CLICK_QML2_IMPORT_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu" -e HOME="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/.clickable/home" 
+                --user 1000  -w /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app --rm  
+                -i docker.io/clickable/amd64-ut24.04-1.x-amd64-37186e3a-ca4e-43e4-8f3a-1fe3a9b606d9 bash -c "set -Eeou pipefail
+trap "exit" SIGINT
+trap "exit" SIGTERM
+execute() {
+find /home/thierry/projets/ubuntu_touch/proton_rust/ -name 'mon-app.apparmor' -maxdepth 1 -mindepth 1
+}
+execute &
+bg_pid=$!
+wait $bg_pid
+exit $?"[0m
+[92mInstalling 
+  /home/thierry/projets/ubuntu_touch/proton_rust/mon-app.apparmor[0m
+[94mComplete command to run:
+docker run -v /home/thierry/.clickable/cargo/registry:/opt/rust/cargo/registry:Z -v /home/thierry/.clickable/cargo/git:/opt/rust/cargo/git:Z -v /home/thierry/.clickable/cargo/.package-cache:/opt/rust/cargo/.package-cache:Z -v /home/thierry/projets/ubuntu_touch/proton_rust:/home/thierry/projets/ubuntu_touch/proton_rust:Z -e GOPATH="/home/thierry/.clickable/go" -e SDK_FRAMEWORK="ubuntu-touch-24.04-1.x" -e CLICK_FRAMEWORK="ubuntu-touch-24.04-1.x" -e CLICK_FRAMEWORK_BASE="24.04-1.x" -e APPARMOR_POLICY="2404.1" -e QT_VERSION="5.12" -e ARCH="amd64" -e ARCH_TRIPLET="x86_64-linux-gnu" -e ARCH_RUST="x86_64-unknown-linux-gnu" -e NUM_PROCS="8" -e ROOT="/home/thierry/projets/ubuntu_touch/proton_rust" -e BUILD_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app" -e SRC_DIR="/home/thierry/projets/ubuntu_touch/proton_rust" -e INSTALL_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install" -e CLICK_LD_LIBRARY_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu" -e CLICK_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu/bin" -e CLICK_QML2_IMPORT_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu" -e HOME="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/.clickable/home" 
+                --user 1000  -w /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app --rm  
+                -i docker.io/clickable/amd64-ut24.04-1.x-amd64-37186e3a-ca4e-43e4-8f3a-1fe3a9b606d9 bash -c "set -Eeou pipefail
+trap "exit" SIGINT
+trap "exit" SIGTERM
+execute() {
+cp --recursive --no-dereference /home/thierry/projets/ubuntu_touch/proton_rust/mon-app.apparmor /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install
+}
+execute &
+bg_pid=$!
+wait $bg_pid
+exit $?"[0m
+[94mComplete command to run:
+docker run -v /home/thierry/.clickable/cargo/registry:/opt/rust/cargo/registry:Z -v /home/thierry/.clickable/cargo/git:/opt/rust/cargo/git:Z -v /home/thierry/.clickable/cargo/.package-cache:/opt/rust/cargo/.package-cache:Z -v /home/thierry/projets/ubuntu_touch/proton_rust:/home/thierry/projets/ubuntu_touch/proton_rust:Z -e GOPATH="/home/thierry/.clickable/go" -e SDK_FRAMEWORK="ubuntu-touch-24.04-1.x" -e CLICK_FRAMEWORK="ubuntu-touch-24.04-1.x" -e CLICK_FRAMEWORK_BASE="24.04-1.x" -e APPARMOR_POLICY="2404.1" -e QT_VERSION="5.12" -e ARCH="amd64" -e ARCH_TRIPLET="x86_64-linux-gnu" -e ARCH_RUST="x86_64-unknown-linux-gnu" -e NUM_PROCS="8" -e ROOT="/home/thierry/projets/ubuntu_touch/proton_rust" -e BUILD_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app" -e SRC_DIR="/home/thierry/projets/ubuntu_touch/proton_rust" -e INSTALL_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install" -e CLICK_LD_LIBRARY_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu" -e CLICK_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu/bin" -e CLICK_QML2_IMPORT_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu" -e HOME="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/.clickable/home" 
+                --user 1000  -w /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app --rm  
+                -i docker.io/clickable/amd64-ut24.04-1.x-amd64-37186e3a-ca4e-43e4-8f3a-1fe3a9b606d9 bash -c "set -Eeou pipefail
+trap "exit" SIGINT
+trap "exit" SIGTERM
+execute() {
+find /home/thierry/projets/ubuntu_touch/proton_rust/ -name 'mon-app.desktop' -maxdepth 1 -mindepth 1
+}
+execute &
+bg_pid=$!
+wait $bg_pid
+exit $?"[0m
+[92mInstalling 
+  /home/thierry/projets/ubuntu_touch/proton_rust/mon-app.desktop[0m
+[94mComplete command to run:
+docker run -v /home/thierry/.clickable/cargo/registry:/opt/rust/cargo/registry:Z -v /home/thierry/.clickable/cargo/git:/opt/rust/cargo/git:Z -v /home/thierry/.clickable/cargo/.package-cache:/opt/rust/cargo/.package-cache:Z -v /home/thierry/projets/ubuntu_touch/proton_rust:/home/thierry/projets/ubuntu_touch/proton_rust:Z -e GOPATH="/home/thierry/.clickable/go" -e SDK_FRAMEWORK="ubuntu-touch-24.04-1.x" -e CLICK_FRAMEWORK="ubuntu-touch-24.04-1.x" -e CLICK_FRAMEWORK_BASE="24.04-1.x" -e APPARMOR_POLICY="2404.1" -e QT_VERSION="5.12" -e ARCH="amd64" -e ARCH_TRIPLET="x86_64-linux-gnu" -e ARCH_RUST="x86_64-unknown-linux-gnu" -e NUM_PROCS="8" -e ROOT="/home/thierry/projets/ubuntu_touch/proton_rust" -e BUILD_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app" -e SRC_DIR="/home/thierry/projets/ubuntu_touch/proton_rust" -e INSTALL_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install" -e CLICK_LD_LIBRARY_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu" -e CLICK_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu/bin" -e CLICK_QML2_IMPORT_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu" -e HOME="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/.clickable/home" 
+                --user 1000  -w /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app --rm  
+                -i docker.io/clickable/amd64-ut24.04-1.x-amd64-37186e3a-ca4e-43e4-8f3a-1fe3a9b606d9 bash -c "set -Eeou pipefail
+trap "exit" SIGINT
+trap "exit" SIGTERM
+execute() {
+cp --recursive --no-dereference /home/thierry/projets/ubuntu_touch/proton_rust/mon-app.desktop /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install
+}
+execute &
+bg_pid=$!
+wait $bg_pid
+exit $?"[0m
+[94mComplete command to run:
+docker run -v /home/thierry/.clickable/cargo/registry:/opt/rust/cargo/registry:Z -v /home/thierry/.clickable/cargo/git:/opt/rust/cargo/git:Z -v /home/thierry/.clickable/cargo/.package-cache:/opt/rust/cargo/.package-cache:Z -v /home/thierry/projets/ubuntu_touch/proton_rust:/home/thierry/projets/ubuntu_touch/proton_rust:Z -e GOPATH="/home/thierry/.clickable/go" -e SDK_FRAMEWORK="ubuntu-touch-24.04-1.x" -e CLICK_FRAMEWORK="ubuntu-touch-24.04-1.x" -e CLICK_FRAMEWORK_BASE="24.04-1.x" -e APPARMOR_POLICY="2404.1" -e QT_VERSION="5.12" -e ARCH="amd64" -e ARCH_TRIPLET="x86_64-linux-gnu" -e ARCH_RUST="x86_64-unknown-linux-gnu" -e NUM_PROCS="8" -e ROOT="/home/thierry/projets/ubuntu_touch/proton_rust" -e BUILD_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app" -e SRC_DIR="/home/thierry/projets/ubuntu_touch/proton_rust" -e INSTALL_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install" -e CLICK_LD_LIBRARY_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu" -e CLICK_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu/bin" -e CLICK_QML2_IMPORT_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu" -e HOME="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/.clickable/home" 
+                --user 1000  -w /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app --rm  
+                -i docker.io/clickable/amd64-ut24.04-1.x-amd64-37186e3a-ca4e-43e4-8f3a-1fe3a9b606d9 bash -c "set -Eeou pipefail
+trap "exit" SIGINT
+trap "exit" SIGTERM
+execute() {
+find /home/thierry/projets/ubuntu_touch/proton_rust/ -name 'assets' -maxdepth 1 -mindepth 1
+}
+execute &
+bg_pid=$!
+wait $bg_pid
+exit $?"[0m
+[92mInstalling 
+  /home/thierry/projets/ubuntu_touch/proton_rust/assets[0m
+[94mComplete command to run:
+docker run -v /home/thierry/.clickable/cargo/registry:/opt/rust/cargo/registry:Z -v /home/thierry/.clickable/cargo/git:/opt/rust/cargo/git:Z -v /home/thierry/.clickable/cargo/.package-cache:/opt/rust/cargo/.package-cache:Z -v /home/thierry/projets/ubuntu_touch/proton_rust:/home/thierry/projets/ubuntu_touch/proton_rust:Z -e GOPATH="/home/thierry/.clickable/go" -e SDK_FRAMEWORK="ubuntu-touch-24.04-1.x" -e CLICK_FRAMEWORK="ubuntu-touch-24.04-1.x" -e CLICK_FRAMEWORK_BASE="24.04-1.x" -e APPARMOR_POLICY="2404.1" -e QT_VERSION="5.12" -e ARCH="amd64" -e ARCH_TRIPLET="x86_64-linux-gnu" -e ARCH_RUST="x86_64-unknown-linux-gnu" -e NUM_PROCS="8" -e ROOT="/home/thierry/projets/ubuntu_touch/proton_rust" -e BUILD_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app" -e SRC_DIR="/home/thierry/projets/ubuntu_touch/proton_rust" -e INSTALL_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install" -e CLICK_LD_LIBRARY_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu" -e CLICK_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu/bin" -e CLICK_QML2_IMPORT_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu" -e HOME="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/.clickable/home" 
+                --user 1000  -w /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app --rm  
+                -i docker.io/clickable/amd64-ut24.04-1.x-amd64-37186e3a-ca4e-43e4-8f3a-1fe3a9b606d9 bash -c "set -Eeou pipefail
+trap "exit" SIGINT
+trap "exit" SIGTERM
+execute() {
+cp --recursive --no-dereference /home/thierry/projets/ubuntu_touch/proton_rust/assets /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install
+}
+execute &
+bg_pid=$!
+wait $bg_pid
+exit $?"[0m
+non-network local connections being added to access control list
+[92mMounting device home to /home/thierry/.clickable/home[0m
+[94mdocker run --privileged --security-opt label=disable --net=host  -v /home/thierry/projets/ubuntu_touch/proton_rust:/home/thierry/projets/ubuntu_touch/proton_rust -v /tmp/.X11-unix:/tmp/.X11-unix -v /tmp/.docker.xauth:/tmp/.docker.xauth -v /home/thierry/.clickable/home:/home/phablet -v /etc/passwd:/etc/passwd -v /dev/shm:/dev/shm -v /etc/machine-id:/etc/machine-id -v /var/lib/dbus:/var/lib/dbus -v /dev/snd:/dev/snd -v /run/user/1000/pulse:/run/user/1000/pulse -v /home/thierry/.config/pulse:/home/phablet/.pulse -v /home/thierry/.clickable/cargo/registry:/opt/rust/cargo/registry -v /home/thierry/.clickable/cargo/git:/opt/rust/cargo/git -e CLICKABLE_DESKTOP_MODE=1 -e LANG=fr_FR.UTF-8 -e LANGUAGE=fr_FR.UTF-8 -e LC_CTYPE=fr_FR.UTF-8 -e LC_NUMERIC=fr_FR.UTF-8 -e LC_TIME=fr_FR.UTF-8 -e LC_COLLATE=fr_FR.UTF-8 -e LC_MONETARY=fr_FR.UTF-8 -e LC_MESSAGES=fr_FR.UTF-8 -e LC_PAPER=fr_FR.UTF-8 -e LC_NAME=fr_FR.UTF-8 -e LC_ADDRESS=fr_FR.UTF-8 -e LC_TELEPHONE=fr_FR.UTF-8 -e LC_MEASUREMENT=fr_FR.UTF-8 -e LC_IDENTIFICATION=fr_FR.UTF-8 -e LC_ALL=fr_FR.UTF-8 -e TZ=Europe/Paris -e APP_DIR=/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install -e TEXTDOMAINDIR='' -e XAUTHORITY=/tmp/.docker.xauth -e DISPLAY=:1 -e QML2_IMPORT_PATH=/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu:/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64 -e LD_LIBRARY_PATH=/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu:/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64 -e PATH=/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu/bin:/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install:/usr/local/nvidia/bin:/bin:/usr/bin:/opt/rust/cargo/bin:/usr/local/go/bin/:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin -e HOME=/home/phablet -e OXIDE_NO_SANDBOX=1 -e UBUNTU_APP_LAUNCH_ARCH=x86_64-linux-gnu -e UITK_ICON_THEME=suru   -w /home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install --user=1000 --rm  -i docker.io/clickable/amd64-ut24.04-1.x-amd64-37186e3a-ca4e-43e4-8f3a-1fe3a9b606d9 bash -c "proton_rust"[0m
+library "libEGL.so" not found
+library "libGLESv2.so" not found
+library "libEGL.so" not found
+library "libGLESv2.so" not found
+[RENDU] 0 bloc(s) HTML, 0 image(s) référencée(s) (0 externe(s)), 0 pièce(s) jointe(s).
+[IMAP] Connexion à imap.gmx.com:993 (STARTTLS=false) pour thierry.durand@gmx.fr...
+[IMAP] Connecté. Authentification...
+[IMAP] Mot de passe envoyé : 13 caractère(s).
+[IMAP][ERREUR] Échec authentification IMAP pour thierry.durand@gmx.fr : No Response: authentication failed (mot de passe envoyé : 13 caractères). Astuce GMX : active l'accès IMAP dans Paramètres > POP3/IMAP (« Autoriser l'accès via un programme externe »).
+[IMAP] Connexion à imap.gmx.com:993 (STARTTLS=false) pour thierry.durand@gmx.fr...
+[IMAP] Connecté. Authentification...
+[IMAP] Mot de passe envoyé : 15 caractère(s).
+[IMAP] INBOX ouverte : 13962 message(s) présent(s).
+[IMAP] Terminé : 25 message(s) décodé(s), 0 avertissement(s).
+[RENDU] 20 bloc(s) HTML, 15 image(s) référencée(s) (15 externe(s)), 0 pièce(s) jointe(s).
+[RENDU] 20 bloc(s) HTML, 15 image(s) référencée(s) (15 externe(s)), 0 pièce(s) jointe(s).
+[RENDU] 22 bloc(s) HTML, 22 image(s) référencée(s) (22 externe(s)), 0 pièce(s) jointe(s).
+[RENDU] 19 bloc(s) HTML, 20 image(s) référencée(s) (20 externe(s)), 0 pièce(s) jointe(s).
+[RENDU] 30 bloc(s) HTML, 49 image(s) référencée(s) (37 externe(s)), 0 pièce(s) jointe(s).
+[RENDU] 2 bloc(s) HTML, 8 image(s) référencée(s) (1 externe(s)), 0 pièce(s) jointe(s).
+[RENDU] 30 bloc(s) HTML, 49 image(s) référencée(s) (37 externe(s)), 0 pièce(s) jointe(s).
+[IMAP] Connexion à imap.gmail.com:993 (STARTTLS=false) pour music.blueride@gmail.com...
+[IMAP] Connecté. Authentification...
+[IMAP] Mot de passe envoyé : 12 caractère(s).
+[IMAP][ERREUR] Échec authentification IMAP pour music.blueride@gmail.com : No Response: [AUTHENTICATIONFAILED] Invalid credentials (Failure) (mot de passe envoyé : 12 caractères). Astuce Gmail : il faut un « mot de passe d'application » (validation en 2 étapes requise), pas le mot de passe du compte.
+[IMAP] Connexion à imap.gmail.com:993 (STARTTLS=false) pour music.blueride@gmail.com...
+[IMAP] Connecté. Authentification...
+[IMAP] Mot de passe envoyé : 10 caractère(s).
+[IMAP][ERREUR] Échec authentification IMAP pour music.blueride@gmail.com : No Response: [AUTHENTICATIONFAILED] Invalid credentials (Failure) (mot de passe envoyé : 10 caractères). Astuce Gmail : il faut un « mot de passe d'application » (validation en 2 étapes requise), pas le mot de passe du compte.
+[IMAP] Connexion à imap.gmail.com:993 (STARTTLS=false) pour music.blueride@gmail.com...
+[IMAP] Connecté. Authentification...
+[IMAP] Mot de passe envoyé : 14 caractère(s).
+[IMAP][ERREUR] Échec authentification IMAP pour music.blueride@gmail.com : No Response: [AUTHENTICATIONFAILED] Invalid credentials (Failure) (mot de passe envoyé : 14 caractères). Astuce Gmail : il faut un « mot de passe d'application » (validation en 2 étapes requise), pas le mot de passe du compte.
+[IMAP] Connexion à imap.gmail.com:993 (STARTTLS=false) pour music.blueride@gmail.com...
+[IMAP] Connecté. Authentification...
+[IMAP] Mot de passe envoyé : 14 caractère(s).
+[IMAP][ERREUR] Échec authentification IMAP pour music.blueride@gmail.com : No Response: [AUTHENTICATIONFAILED] Invalid credentials (Failure) (mot de passe envoyé : 14 caractères). Astuce Gmail : il faut un « mot de passe d'application » (validation en 2 étapes requise), pas le mot de passe du compte.
+[IMAP] Connexion à imap.gmail.com:993 (STARTTLS=false) pour music.blueride@gmail.com...
+[IMAP] Connecté. Authentification...
+[IMAP] Mot de passe envoyé : 12 caractère(s).
+[IMAP][ERREUR] Échec authentification IMAP pour music.blueride@gmail.com : No Response: [AUTHENTICATIONFAILED] Invalid credentials (Failure) (mot de passe envoyé : 12 caractères). Astuce Gmail : il faut un « mot de passe d'application » (validation en 2 étapes requise), pas le mot de passe du compte.
+[IMAP] Connexion à imap.gmx.com:993 (STARTTLS=false) pour thierry.durand@gmx.fr...
+[IMAP] Connecté. Authentification...
+[IMAP] Mot de passe envoyé : 15 caractère(s).
+[IMAP] INBOX ouverte : 13962 message(s) présent(s).
+[IMAP] Terminé : 25 message(s) décodé(s), 0 avertissement(s).
+[RENDU] 20 bloc(s) HTML, 15 image(s) référencée(s) (15 externe(s)), 0 pièce(s) jointe(s).
+[RENDU] 20 bloc(s) HTML, 15 image(s) référencée(s) (15 externe(s)), 0 pièce(s) jointe(s).
+[RENDU] 22 bloc(s) HTML, 22 image(s) référencée(s) (22 externe(s)), 0 pièce(s) jointe(s).
+[RENDU] 17 bloc(s) HTML, 2 image(s) référencée(s) (2 externe(s)), 0 pièce(s) jointe(s).
+[RENDU] 14 bloc(s) HTML, 8 image(s) référencée(s) (8 externe(s)), 0 pièce(s) jointe(s).
+[RENDU] 25 bloc(s) HTML, 15 image(s) référencée(s) (15 externe(s)), 0 pièce(s) jointe(s).

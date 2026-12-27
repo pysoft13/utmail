@@ -1,0 +1,19 @@
+{
+  "name": "utmail.durand",
+  "description": "email app for multiple accounts with inline pdf and picture display+system notifications",
+  "architecture": "@CLICK_ARCH@",
+  "title": "UTmail",
+  "hooks": {
+    "UTmail": {
+      "apparmor": "UTmail.apparmor",
+      "desktop": "UTmail.desktop"
+    },
+    "push": {
+      "apparmor": "push.apparmor",
+      "push-helper": "push-helper.json"
+    }
+  },
+  "version": "0.1.3",
+  "maintainer": "thierry durand <thierry.durand@gmx.fr>",
+  "framework": "@CLICK_FRAMEWORK@"
+}

@@ -1,0 +1,21 @@
+#!/bin/sh
+# Push helper UTmail — écrit toujours un HelperOutput JSON valide.
+# Appelé par lomiri-push-service avec : push-helper <infile> <outfile>
+INFILE="${1:-}"
+OUTFILE="${2:-}"
+FALLBACK='{"message":"new-mail","notification":{"card":{"summary":"UTmail","body":"Nouveau message","popup":true,"persist":true},"sound":true,"vibrate":true}}'
+
+RAW=""
+if [ -n "$INFILE" ] && [ -f "$INFILE" ]; then
+  RAW=$(cat "$INFILE" 2>/dev/null || true)
+fi
+if [ -z "$RAW" ]; then
+  RAW="$FALLBACK"
+fi
+
+if [ -n "$OUTFILE" ]; then
+  printf '%s\n' "$RAW" > "$OUTFILE"
+else
+  printf '%s\n' "$RAW"
+fi
+exit 0

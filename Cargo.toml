@@ -1,0 +1,62 @@
+[package]
+name = "proton_rust"
+version = "0.5.0"
+edition = "2021"
+description = "Client de messagerie IMAP/SMTP léger pour téléphone et ordinateur"
+
+[dependencies]
+base64 = "0.22"
+mail-parser = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "system_fonts",
+    "wayland",
+    "x11",
+] }
+rfd = "0.15"
+imap = { version = "3.0.0-alpha.15", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+dirs = "7.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+ureq = { version = "3", features = ["rustls"] }
+open = "5"
+scraper = "0.29.0"
+ego-tree = "0.11.1"
+lettre = { version = "0.11.26", default-features = false, features = ["smtp-transport", "builder", "rustls-tls", "ring"] }
+imap-proto = "0.16.7"
+hayro = { version = "0.10.0", features = ["embed-fonts"] }
+zbus = { version = "5", default-features = false, features = ["blocking-api"] }
+
+[profile.release]
+opt-level = "s"     # exécutable plus compact (téléphone)
+lto = "thin"
+strip = true
+codegen-units = 4
+
+# Paquet Debian (Droidian, Mobian, Debian…) : `cargo deb`, voir build_deb.sh
+[package.metadata.deb]
+name = "mail-rust"
+maintainer = "Mail Rust <mail-rust@localhost>"
+copyright = "2026, Mail Rust"
+section = "mail"
+priority = "optional"
+extended-description = """\
+Client de messagerie IMAP/SMTP : boîte de réception, lecture des mails HTML avec images, \
+pièces jointes, visionneuse PDF, réponse et nouveau message. Interface tactile avec clavier \
+virtuel intégré."""
+# Bibliothèques chargées à l'exécution (le programme les ouvre dynamiquement) :
+# Wayland, clavier, rendu graphique (EGL/OpenGL ES ou Vulkan), certificats TLS, xdg-open.
+depends = "libc6, libwayland-client0, libxkbcommon0, libegl1, libgles2 | libgl1, ca-certificates, xdg-utils"
+recommends = "libvulkan1"
+assets = [
+    ["target/release/proton_rust", "usr/bin/mail-rust", "755"],
+    ["packaging/mail-rust.desktop", "usr/share/applications/mail-rust.desktop", "644"],
+    ["packaging/mail-rust.png", "usr/share/icons/hicolor/512x512/apps/mail-rust.png", "644"],
+    ["packaging/mail-rust-127.png", "usr/share/icons/hicolor/128x128/apps/mail-rust.png", "644"],
+]

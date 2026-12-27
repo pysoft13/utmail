@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Proton Rust
+Exec=/usr/bin/proton_rust
+Icon=proton_rust
+Terminal=false
+Type=Application
+Categories=Network;Email;
+X-Purism-FormFactor=Workstation;Mobile;

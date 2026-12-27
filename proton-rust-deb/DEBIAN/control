@@ -1,0 +1,9 @@
+Package: proton-rust
+Version: 0.5.0
+Section: utils
+Priority: optional
+Architecture: arm64
+Depends: libc6, libgcc-s1, libegl1, libgles2, libgl1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libxkbcommon0
+Maintainer: Thierry Durand <vous@example.com>
+Description: Client e-mail Rust (eframe/egui) pour Droidian
+ Version arm64 emballee pour Phosh.

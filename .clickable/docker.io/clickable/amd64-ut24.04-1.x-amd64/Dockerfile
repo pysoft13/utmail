@@ -1,0 +1,21 @@
+FROM docker.io/clickable/amd64-ut24.04-1.x-amd64
+LABEL base_image_hash="sha256:695c54fea7a4704ff6d6214979ca176d7cfedcf79ce8768704e3d2fef33217b4"
+ARG GOPATH="/home/thierry/.clickable/go"
+ARG SDK_FRAMEWORK="ubuntu-touch-24.04-1.x"
+ARG CLICK_FRAMEWORK="ubuntu-touch-24.04-1.x"
+ARG CLICK_FRAMEWORK_BASE="24.04-1.x"
+ARG APPARMOR_POLICY="2404.1"
+ARG QT_VERSION="5.12"
+ARG ARCH="amd64"
+ARG ARCH_TRIPLET="x86_64-linux-gnu"
+ARG ARCH_RUST="x86_64-unknown-linux-gnu"
+ARG NUM_PROCS="8"
+ARG ROOT="/home/thierry/projets/ubuntu_touch/proton_rust"
+ARG BUILD_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app"
+ARG SRC_DIR="/home/thierry/projets/ubuntu_touch/proton_rust"
+ARG INSTALL_DIR="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install"
+ARG CLICK_LD_LIBRARY_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu"
+ARG CLICK_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu/bin"
+ARG CLICK_QML2_IMPORT_PATH="/home/thierry/projets/ubuntu_touch/proton_rust/build/x86_64-linux-gnu/app/install/lib/x86_64-linux-gnu"
+
+RUN rustup default 1.100.1

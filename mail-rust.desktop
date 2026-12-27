@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Mail Rust
+GenericName=Messagerie
+Comment=Client de messagerie IMAP/SMTP léger
+Exec=mail-rust
+Icon=mail-rust
+Terminal=false
+Categories=Network;Email;
+StartupNotify=true
+StartupWMClass=mail-rust
+X-Purism-FormFactor=Workstation;Mobile;
