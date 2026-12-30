@@ -5,13 +5,13 @@ INFILE="${1:-}"
 OUTFILE="${2:-}"
 FALLBACK='{"message":"new-mail","notification":{"card":{"summary":"UTmail","body":"Nouveau message","popup":true,"persist":true},"sound":true,"vibrate":true}}'
 
+# Uniquement des commandes internes au shell : le profil AppArmor du helper
+# peut refuser les programmes externes (cat), et aucune notification ne sort alors.
 RAW=""
-if [ -n "$INFILE" ] && [ -f "$INFILE" ]; then
-  RAW=$(cat "$INFILE" 2>/dev/null || true)
+if [ -n "$INFILE" ] && [ -r "$INFILE" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do RAW="$RAW$line"; done < "$INFILE"
 fi
-if [ -z "$RAW" ]; then
-  RAW="$FALLBACK"
-fi
+[ -n "$RAW" ] || RAW="$FALLBACK"
 
 if [ -n "$OUTFILE" ]; then
   printf '%s\n' "$RAW" > "$OUTFILE"

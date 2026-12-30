@@ -1,7 +1,16 @@
 {
     "policy_groups": [
         "networking",
-        "push-notification-client"
+        "audio",
+        "microphone",
+        "push-notification-client",
+        "picture_files_read",
+        "music_files_read",
+        "video_files_read"
+    ],
+    "read_path": [
+        "@{HOME}/Downloads/",
+        "@{HOME}/Documents/"
     ],
     "policy_version": 2404.1
 }

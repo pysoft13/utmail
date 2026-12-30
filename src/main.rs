@@ -1,17 +1,16 @@
 mod accounts_store;
-mod i18n;
 mod imap_client;
 mod pdfview;
 mod smtp_client;
-mod url_opener;
+mod dictation;
+mod filepicker;
 mod vkeyboard;
 
 use accounts_store::{config_path, load_config, save_config, SavedConfig};
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke};
-use i18n::{tr, Lang, LangPref};
 use imap_client::{
     delete_inbox_message, fetch_inbox_messages, AccountConfig, DeleteOutcome, StoredEmail,
-    SyncResult,
+    SyncMessage, SyncResult,
 };
 use proton_rust::{
     build_html_view, build_reply_draft, collect_image_srcs, decode_data_uri_image,
@@ -483,94 +482,27 @@ struct LoadedTexture {
 
 type RemoteImgMsg = (String, Result<([usize; 2], Vec<u8>), String>);
 
-const MAX_KNOWN_KEYS_PER_ACCOUNT: usize = 500;
-const MAX_CONCURRENT_REMOTE_IMAGES: usize = 6;
-const MAX_FAILED_REMOTE_URLS: usize = 512;
-const MAX_PENDING_REMOTE_URLS: usize = 128;
-
-enum SyncEvent {
-    Progress(String),
-    SingleDone(Result<SyncResult, String>),
-    AllDone {
-        items: Vec<(String, StoredEmail)>,
-        warnings: Vec<String>,
-        succeeded_accounts: Vec<String>,
-    },
-}
-
 struct BgCheckMsg {
     email: String,
     result: Result<Vec<(String, String)>, String>,
 }
 
-fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| s.to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "cause inconnue".to_string())
-}
-
-fn mail_digest(mail: &StoredEmail) -> (String, String) {
-    let msg_id = match mail.uid {
-        Some(u) => format!("uid:{u}"),
-        None => format!("seq:{}", mail.uid_or_seq),
-    };
-    let subj = if mail.parsed.subject.trim().is_empty() {
-        "(Sans objet)".to_string()
-    } else {
-        mail.parsed.subject.clone()
-    };
-    (msg_id, subj)
-}
-
 fn extract_mail_digests(emails: &[StoredEmail]) -> Vec<(String, String)> {
-    emails.iter().map(mail_digest).collect()
-}
-
-fn prune_known_mail_keys_for_account(
-    known_mail_keys: &mut HashSet<String>,
-    account_email: &str,
-    max_keys: usize,
-) -> bool {
-    let acc_key = account_email.trim().to_ascii_lowercase();
-    let prefix = format!("{acc_key}:");
-    let mut uid_keys: Vec<(u32, String)> = Vec::new();
-    let mut seq_keys: Vec<(u32, String)> = Vec::new();
-    for k in known_mail_keys.iter() {
-        if let Some(rest) = k.strip_prefix(&prefix) {
-            if let Some(uid_str) = rest.strip_prefix("uid:") {
-                if let Ok(uid) = uid_str.parse::<u32>() {
-                    uid_keys.push((uid, k.clone()));
-                    continue;
-                }
-            }
-            let seq = rest
-                .strip_prefix("seq:")
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(0);
-            seq_keys.push((seq, k.clone()));
-        }
-    }
-    if uid_keys.len() + seq_keys.len() <= max_keys {
-        return false;
-    }
-
-    uid_keys.sort_unstable_by_key(|(uid, _)| std::cmp::Reverse(*uid));
-    let keep_uid = max_keys.min(uid_keys.len());
-    let mut removed = false;
-    for (_, k) in uid_keys.into_iter().skip(keep_uid) {
-        removed |= known_mail_keys.remove(&k);
-    }
-
-    let keep_seq = max_keys.saturating_sub(keep_uid);
-    if seq_keys.len() > keep_seq {
-        seq_keys.sort_unstable_by_key(|(seq, _)| std::cmp::Reverse(*seq));
-        for (_, k) in seq_keys.into_iter().skip(keep_seq) {
-            removed |= known_mail_keys.remove(&k);
-        }
-    }
-    removed
+    emails
+        .iter()
+        .map(|mail| {
+            let msg_id = match mail.uid {
+                Some(u) => format!("uid:{u}"),
+                None => format!("seq:{}", mail.uid_or_seq),
+            };
+            let subj = if mail.parsed.subject.trim().is_empty() {
+                "(Sans objet)".to_string()
+            } else {
+                mail.parsed.subject.clone()
+            };
+            (msg_id, subj)
+        })
+        .collect()
 }
 
 fn register_known_mails(
@@ -581,6 +513,11 @@ fn register_known_mails(
 ) -> Vec<String> {
     let acc_key = account_email.trim().to_ascii_lowercase();
     let had_seen_account = !seen_accounts.insert(acc_key.clone());
+    let sample_items: Vec<(&str, &str)> = digests
+        .iter()
+        .take(5)
+        .map(|(id, subj)| (id.as_str(), subj.as_str()))
+        .collect();
     let last_id = digests.last().map(|(id, _)| id.as_str()).unwrap_or("<none>");
 
     let mut new_subjects = Vec::new();
@@ -594,100 +531,16 @@ fn register_known_mails(
             }
         }
     }
-    let debug_verbose = std::env::var_os("UTMAIL_DEBUG_MAIL_KEYS").is_some();
-    if debug_verbose {
-        let sample_items: Vec<(&str, &str)> = digests
-            .iter()
-            .take(5)
-            .map(|(id, subj)| (id.as_str(), subj.as_str()))
-            .collect();
-        eprintln!(
-            "[MAIL_KEYS] compte={acc_key} had_seen_account={had_seen_account} digests={} known_total={} insérées={} notif_count={} first5={:?} last={last_id} new_keys={:?}",
-            digests.len(),
-            known_mail_keys.len(),
-            inserted_keys.len(),
-            new_subjects.len(),
-            sample_items,
-            inserted_keys,
-        );
-    } else {
-        eprintln!(
-            "[MAIL_KEYS] compte={acc_key} had_seen_account={had_seen_account} digests={} known_total={} insérées={} notif_count={} last={last_id}",
-            digests.len(),
-            known_mail_keys.len(),
-            inserted_keys.len(),
-            new_subjects.len(),
-        );
-    }
+    eprintln!(
+        "[MAIL_KEYS] compte={acc_key} had_seen_account={had_seen_account} digests={} known_total={} insérées={} notif_count={} first5={:?} last={last_id} new_keys={:?}",
+        digests.len(),
+        known_mail_keys.len(),
+        inserted_keys.len(),
+        new_subjects.len(),
+        sample_items,
+        inserted_keys,
+    );
     new_subjects
-}
-
-fn write_private_atomic(
-    path: &Path,
-    content: &str,
-    restrict_parent_dir: bool,
-) -> Result<(), String> {
-    #[cfg(not(unix))]
-    let _ = restrict_parent_dir;
-
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Création dossier {} : {e}", parent.display()))?;
-            #[cfg(unix)]
-            if restrict_parent_dir {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            }
-        }
-    }
-
-    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp_path = path.with_file_name(tmp_name);
-
-    let write_res: std::io::Result<()> = (|| {
-        #[cfg(unix)]
-        let mut file = {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let f = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp_path)?;
-            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-            f
-        };
-        #[cfg(not(unix))]
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-
-        use std::io::Write;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Écriture {} : {err}", tmp_path.display()));
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Remplacement {} : {err}", path.display()));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
 }
 
 fn dbus_escape_path_segment(s: &str) -> String {
@@ -729,28 +582,6 @@ fn seen_mails_path() -> PathBuf {
     config_path().with_file_name("seen_mails.json")
 }
 
-fn ui_prefs_path() -> PathBuf {
-    config_path().with_file_name("ui_prefs.json")
-}
-
-fn load_lang_pref_from(path: &Path) -> LangPref {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return LangPref::Auto;
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return LangPref::Auto;
-    };
-    v.get("language")
-        .and_then(|x| x.as_str())
-        .map(LangPref::from_code)
-        .unwrap_or(LangPref::Auto)
-}
-
-fn save_lang_pref_to(path: &Path, pref: LangPref) -> Result<(), String> {
-    let body = serde_json::json!({ "language": pref.as_code() }).to_string();
-    write_private_atomic(path, &body, true)
-}
-
 fn load_seen_mails_from(path: &Path) -> (HashSet<String>, HashSet<String>) {
     let mut seen_accounts = HashSet::new();
     let mut known_mail_keys = HashSet::new();
@@ -785,6 +616,12 @@ fn save_seen_mails_to(
     seen_accounts: &HashSet<String>,
     known_mail_keys: &HashSet<String>,
 ) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Création dossier {} : {e}", parent.display()))?;
+        }
+    }
     let mut seen_vec: Vec<&str> = seen_accounts.iter().map(String::as_str).collect();
     seen_vec.sort_unstable();
     let mut keys_vec: Vec<&str> = known_mail_keys.iter().map(String::as_str).collect();
@@ -794,7 +631,17 @@ fn save_seen_mails_to(
         "known_mail_keys": keys_vec,
     })
     .to_string();
-    write_private_atomic(path, &content, true)
+
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp_path = path.with_file_name(tmp_name);
+    if fs::write(&tmp_path, &content).is_ok() {
+        if fs::rename(&tmp_path, path).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp_path);
+    }
+    fs::write(path, content).map_err(|e| format!("Écriture {} : {e}", path.display()))
 }
 
 fn remove_deleted_mail_entries(
@@ -954,6 +801,33 @@ fn send_postal_notification_dbus(title: &str, detail: &str) -> bool {
     false
 }
 
+
+/// Ubuntu Touch : `xdg-open` est inopérant en confinement, il faut passer par l'URL dispatcher.
+fn dispatch_url_ubuntu_touch(url: &str) -> bool {
+    if std::env::var_os("APP_ID").is_none() {
+        return false;
+    }
+    let dbus = zbus::blocking::Connection::session().and_then(|conn| {
+        conn.call_method(
+            Some("com.lomiri.URLDispatcher"),
+            "/com/lomiri/URLDispatcher",
+            Some("com.lomiri.URLDispatcher"),
+            "DispatchURL",
+            &(url, ""),
+        )
+        .map(|_| ())
+    });
+    match dbus {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!("[LIEN] URLDispatcher : {err}");
+            std::process::Command::new("lomiri-url-dispatcher")
+                .arg(url)
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    }
+}
 
 fn card() -> Frame {
     Frame::new()
@@ -1703,7 +1577,7 @@ fn load_texture_from_bytes(
 }
 
 impl OpenedMessage {
-    fn build(ctx: &egui::Context, prefix: &str, raw: &[u8], lang: Lang) -> Self {
+    fn build(ctx: &egui::Context, prefix: &str, raw: &[u8]) -> Self {
         let content = extract_message_content(raw);
         let blocks = message_blocks(raw);
 
@@ -1722,13 +1596,7 @@ impl OpenedMessage {
                     &att.bytes,
                 ) {
                     Ok(t) => (Some(t), None),
-                    Err(err) => (
-                        None,
-                        Some(match lang {
-                            Lang::Fr => format!("Aperçu indisponible ({err})"),
-                            Lang::En => format!("Preview unavailable ({err})"),
-                        }),
-                    ),
+                    Err(err) => (None, Some(format!("Aperçu indisponible ({err})"))),
                 }
             } else {
                 (None, None)
@@ -1762,7 +1630,7 @@ impl OpenedMessage {
                     if let Ok(t) = load_texture_from_bytes(
                         ctx,
                         format!("{prefix}_data_{i}"),
-                        tr(lang, "image intégrée", "embedded image"),
+                        "image intégrée",
                         "image",
                         &bytes,
                     ) {
@@ -1800,8 +1668,6 @@ struct MailInspectorApp {
     selected_indices: HashSet<usize>,
     /// Suivi d'un appui maintenu sur une ligne (idx, instant, position départ).
     avatar_hold: Option<(usize, Instant, egui::Pos2)>,
-    /// Empêche le relâchement d'un appui long d'ouvrir ou de décocher immédiatement la ligne.
-    avatar_hold_consumed: bool,
     confirm_delete: bool,
     confirm_bulk_delete: bool,
     is_deleting: bool,
@@ -1818,22 +1684,16 @@ struct MailInspectorApp {
     pdf_rx: Receiver<PdfJobResult>,
     status_shown: String,
     status_changed: Instant,
-    status_expires_at: Option<Instant>,
-    url_open_tx: Sender<Result<String, String>>,
-    url_open_rx: Receiver<Result<String, String>>,
-    link_hold: Option<(egui::Id, Instant, egui::Pos2)>,
-    link_hold_consumed: bool,
     compose_is_reply: bool,
-    attach_path_input: String,
     compose_error: Option<String>,
     is_sending: bool,
     send_rx: Option<Receiver<Result<(), String>>>,
     show_raw_in_inbox: bool,
-    sync_rx: Option<Receiver<(u64, SyncEvent)>>,
-    sync_generation: u64,
+    sync_rx: Option<Receiver<SyncMessage>>,
     is_syncing: bool,
     last_sync_error: Option<String>,
     last_sync_warning: Option<String>,
+    html_view_counter: u32,
 
     inbox_images_dirty: bool,
     inbox_view: OpenedMessage,
@@ -1842,8 +1702,6 @@ struct MailInspectorApp {
     inspector_images_dirty: bool,
     inspector_view: OpenedMessage,
 
-    lang_pref: LangPref,
-    lang: Lang,
     auto_load_remote_images: bool,
     ui_scale_user: f32,
     poll_interval_secs: u64,
@@ -1855,6 +1713,9 @@ struct MailInspectorApp {
     auto_zoom: f32,
     vk_mode: VkMode,
     vk_layer: vkeyboard::Layer,
+    kb: vkeyboard::KbState,
+    dict_anchor: Option<(usize, String)>,
+    file_picker: Option<filepicker::FilePicker>,
     vk_visible: bool,
     vk_target: Option<egui::Id>,
     vk_pending: Vec<egui::Event>,
@@ -1865,7 +1726,6 @@ struct MailInspectorApp {
     remote_tx: Sender<RemoteImgMsg>,
     remote_rx: Receiver<RemoteImgMsg>,
     remote_textures: HashMap<String, LoadedTexture>,
-    pending_remote_urls: Vec<String>,
     loading_remote_urls: HashSet<String>,
     failed_remote_urls: HashMap<String, String>,
 
@@ -1899,8 +1759,6 @@ Bonjour Bob,\nTest d'interface graphique en Rust sur Linux.\n"
 
         let _ = fs::remove_dir_all(std::env::temp_dir().join("proton_rust_view"));
 
-        let lang_pref = load_lang_pref_from(&ui_prefs_path());
-        let lang = lang_pref.resolve();
         let mut accounts: Vec<AccountConfig> = Vec::new();
         let mut selected_account = 0usize;
         let mut auto_load_remote_images = true;
@@ -1914,12 +1772,7 @@ Bonjour Bob,\nTest d'interface graphique en Rust sur Linux.\n"
                 }
             }
         }
-        let mut status = tr(
-            lang,
-            "Ajoute un compte dans l'onglet Comptes",
-            "Add an account in the Accounts tab",
-        )
-        .to_string();
+        let mut status = "Ajoute un compte dans l'onglet Comptes".to_string();
         let mut is_error = false;
 
         match load_config() {
@@ -1958,22 +1811,12 @@ Bonjour Bob,\nTest d'interface graphique en Rust sur Linux.\n"
 
                 if accounts.is_empty() {
                     status = if removed > 0 {
-                        tr(
-                            lang,
-                            "Compte Proton retiré — configure Gmail, GMX ou LaPoste.net",
-                            "Proton account removed — set up Gmail, GMX or LaPoste.net",
-                        )
-                        .to_string()
+                        "Compte Proton retiré — configure Gmail, GMX ou LaPoste.net".to_string()
                     } else {
-                        tr(
-                            lang,
-                            "Ajoute un compte dans l'onglet Comptes",
-                            "Add an account in the Accounts tab",
-                        )
-                        .to_string()
+                        "Ajoute un compte dans l'onglet Comptes".to_string()
                     };
                 } else {
-                    status = i18n::accounts_loaded(lang, accounts.len());
+                    status = format!("{} compte(s) chargé(s)", accounts.len());
                 }
             }
             Ok(None) => {}
@@ -1991,7 +1834,6 @@ Bonjour Bob,\nTest d'interface graphique en Rust sur Linux.\n"
 
         let (remote_tx, remote_rx) = mpsc::channel();
         let (pdf_tx, pdf_rx) = mpsc::channel::<PdfJobResult>();
-        let (url_open_tx, url_open_rx) = mpsc::channel::<Result<String, String>>();
         let (seen_accounts, known_mail_keys) = load_seen_mails_from(&seen_mails_path());
         let accounts_empty = accounts.is_empty();
 
@@ -2008,7 +1850,6 @@ Bonjour Bob,\nTest d'interface graphique en Rust sur Linux.\n"
             multi_select: false,
             selected_indices: HashSet::new(),
             avatar_hold: None,
-            avatar_hold_consumed: false,
             confirm_delete: false,
             confirm_bulk_delete: false,
             is_deleting: false,
@@ -2025,30 +1866,22 @@ Bonjour Bob,\nTest d'interface graphique en Rust sur Linux.\n"
             pdf_rx,
             status_shown: String::new(),
             status_changed: Instant::now(),
-            status_expires_at: None,
-            url_open_tx,
-            url_open_rx,
-            link_hold: None,
-            link_hold_consumed: false,
             compose_is_reply: false,
-            attach_path_input: String::new(),
             compose_error: None,
             is_sending: false,
             send_rx: None,
             selected_mail: 0,
             show_raw_in_inbox: false,
             sync_rx: None,
-            sync_generation: 0,
             is_syncing: false,
             last_sync_error: None,
             last_sync_warning: None,
+            html_view_counter: 0,
             inbox_images_dirty: true,
             inbox_view: OpenedMessage::default(),
             inspector_raw_bytes: sample_bytes,
             inspector_images_dirty: true,
             inspector_view: OpenedMessage::default(),
-            lang_pref,
-            lang,
             auto_load_remote_images,
             ui_scale_user,
             poll_interval_secs,
@@ -2065,6 +1898,9 @@ Bonjour Bob,\nTest d'interface graphique en Rust sur Linux.\n"
                     .as_deref(),
             ),
             vk_layer: vkeyboard::Layer::Lower,
+            kb: vkeyboard::KbState::load(),
+            dict_anchor: None,
+            file_picker: None,
             vk_visible: false,
             vk_target: None,
             vk_pending: Vec::new(),
@@ -2075,7 +1911,6 @@ Bonjour Bob,\nTest d'interface graphique en Rust sur Linux.\n"
             remote_tx,
             remote_rx,
             remote_textures: HashMap::new(),
-            pending_remote_urls: Vec::new(),
             loading_remote_urls: HashSet::new(),
             failed_remote_urls: HashMap::new(),
             ptr_pull_distance: 0.0,
@@ -2130,7 +1965,66 @@ impl MailInspectorApp {
         }
     }
 
+    /// Dictée : en rédaction, le texte s'écrit au fur et à mesure dans le message, où que soit le focus.
+    fn apply_dictation(&mut self, ctx: &egui::Context) {
+        if !self.kb.dictating() {
+            self.dict_anchor = None;
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        let update = self.kb.poll_dictation();
+        if self.page != Page::Compose {
+            // Ailleurs, seul le texte final est tapé dans le champ actif.
+            if let Some(d) = update.filter(|d| d.done && !d.text.is_empty()) {
+                let action = if d.text == "\n" {
+                    vkeyboard::KeyAction::Enter
+                } else {
+                    vkeyboard::KeyAction::Replace { erase: 0, text: format!("{} ", d.text) }
+                };
+                self.vk_handle(ctx, action);
+            }
+            return;
+        }
+        let id = egui::Id::new("compose_body");
+        let state = egui::TextEdit::load_state(ctx, id);
+        let body = &mut self.compose.body;
+        // Point d'insertion retenu au départ : le curseur, sinon avant la citation d'une réponse.
+        let (at, old) = self.dict_anchor.get_or_insert_with(|| {
+            let at = match state.as_ref().and_then(|s| s.cursor.char_range()) {
+                Some(range) => body
+                    .char_indices()
+                    .nth(range.primary.index.0)
+                    .map_or(body.len(), |(b, _)| b),
+                None if body.starts_with('\n') => 0,
+                None => body.len(),
+            };
+            (at, String::new())
+        });
+        let Some(d) = update else { return };
+        if d.text.is_empty() {
+            return;
+        }
+        // Le message a été modifié entre-temps : on continue à la fin.
+        if !body.get(*at..).is_some_and(|rest| rest.starts_with(old.as_str())) {
+            *at = body.len();
+            old.clear();
+        }
+        let glued = body[..*at].ends_with(char::is_whitespace) || d.text.starts_with(['\n', ',', '.']);
+        let lead = if *at == 0 || glued { "" } else { " " };
+        let tail = if d.done && !d.text.ends_with('\n') { " " } else { "" };
+        let new = format!("{lead}{}{tail}", d.text);
+        body.replace_range(*at..*at + old.len(), &new);
+        let end = body[..*at + new.len()].chars().count();
+        *old = new;
+        if let Some(mut state) = state {
+            let cursor = egui::text::CCursor::new(egui::text::CharIndex(end));
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+            state.store(ctx, id);
+        }
+    }
+
     fn vk_begin_frame(&mut self, ctx: &egui::Context) {
+        self.apply_dictation(ctx);
         if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))) {
             self.touch_seen = true;
         }
@@ -2152,11 +2046,16 @@ impl MailInspectorApp {
             return;
         }
 
+        // Toucher hors du clavier déplace peut-être le curseur : le mot suivi n'est plus fiable.
+        if ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !self.vk_rect.contains(p))) {
+            self.kb.reset_word();
+        }
+
         if ctx.egui_wants_keyboard_input() {
             self.vk_visible = true;
             self.vk_hide_countdown = 0;
             self.vk_target = ctx.memory(|m| m.focused());
-        } else if self.vk_visible && self.vk_focus_hold == 0 {
+        } else if self.vk_visible && self.vk_focus_hold == 0 && !self.kb.dictating() {
             let pressed = ctx.input(|i| {
                 if i.pointer.any_pressed() {
                     i.pointer.interact_pos()
@@ -2285,18 +2184,18 @@ impl MailInspectorApp {
             accounts: self.accounts.clone(),
         };
         match serde_json::to_string_pretty(&cfg) {
-            Ok(json) => match write_private_atomic(&path, &json, false) {
+            Ok(json) => match fs::write(&path, json) {
                 Ok(()) => {
-                    self.status = i18n::config_exported(self.lang, &path.display().to_string());
+                    self.status = format!("Configuration exportée : {}", path.display());
                     self.is_error = false;
                 }
                 Err(err) => {
-                    self.status = i18n::export_write_failed(self.lang, &err);
+                    self.status = format!("Échec écriture export : {err}");
                     self.is_error = true;
                 }
             },
             Err(err) => {
-                self.status = i18n::json_serialize_failed(self.lang, &err.to_string());
+                self.status = format!("Échec sérialisation JSON : {err}");
                 self.is_error = true;
             }
         }
@@ -2314,7 +2213,7 @@ impl MailInspectorApp {
         let raw = match fs::read_to_string(&path) {
             Ok(s) => s,
             Err(err) => {
-                self.status = i18n::read_failed(self.lang, &path.display().to_string(), &err.to_string());
+                self.status = format!("Lecture impossible ({}) : {err}", path.display());
                 self.is_error = true;
                 return;
             }
@@ -2323,7 +2222,7 @@ impl MailInspectorApp {
         let imported: SavedConfig = match serde_json::from_str(&raw) {
             Ok(c) => c,
             Err(err) => {
-                self.status = i18n::invalid_json(self.lang, &err.to_string());
+                self.status = format!("JSON invalide : {err}");
                 self.is_error = true;
                 return;
             }
@@ -2336,12 +2235,7 @@ impl MailInspectorApp {
             .collect();
 
         if filtered.is_empty() {
-            self.status = tr(
-                self.lang,
-                "Aucun compte valide trouvé dans le fichier importé.",
-                "No valid account found in the imported file.",
-            )
-            .to_string();
+            self.status = "Aucun compte valide trouvé dans le fichier importé.".to_string();
             self.is_error = true;
             return;
         }
@@ -2377,10 +2271,10 @@ impl MailInspectorApp {
         }
 
         if self.persist_config() {
-            self.status = i18n::accounts_imported(
-                self.lang,
+            self.status = format!(
+                "{} compte(s) disponible(s) après import depuis {}",
                 self.accounts.len(),
-                &path.display().to_string(),
+                path.display()
             );
             self.is_error = false;
         }
@@ -2388,22 +2282,11 @@ impl MailInspectorApp {
 
     fn save_poll_interval(&mut self) {
         let path = config_path().with_file_name("auto_check.json");
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
         let body = serde_json::json!({ "poll_interval_secs": self.poll_interval_secs });
-        if let Err(err) = write_private_atomic(&path, &body.to_string(), true) {
-            eprintln!("[AUTO_CHECK][ERREUR] {err}");
-        }
-    }
-
-    fn set_lang_pref(&mut self, pref: LangPref) {
-        self.lang_pref = pref;
-        self.lang = pref.resolve();
-        if let Err(err) = save_lang_pref_to(&ui_prefs_path(), pref) {
-            eprintln!("[UI_PREFS][ERREUR] {err}");
-        }
-        self.set_timed_status(
-            i18n::lang_changed(self.lang).to_string(),
-            Duration::from_secs(3),
-        );
+        let _ = fs::write(path, body.to_string());
     }
 
     fn save_seen_mails(&self) {
@@ -2423,7 +2306,11 @@ impl MailInspectorApp {
             subjects.len(),
             subjects
         );
-        let title = i18n::new_mails_title(self.lang, subjects.len());
+        let title = if subjects.len() == 1 {
+            "Nouveau message".to_string()
+        } else {
+            format!("{} nouveaux messages", subjects.len())
+        };
         let detail = if subjects.len() == 1 {
             subjects[0].clone()
         } else {
@@ -2476,52 +2363,24 @@ impl MailInspectorApp {
         if self.remote_textures.contains_key(url)
             || self.loading_remote_urls.contains(url)
             || self.failed_remote_urls.contains_key(url)
-            || self.pending_remote_urls.iter().any(|u| u == url)
         {
             return;
         }
-        if self.pending_remote_urls.len() >= MAX_PENDING_REMOTE_URLS {
-            return;
-        }
-        self.pending_remote_urls.push(url.to_string());
-        self.pump_remote_image_queue();
-    }
+        let url_owned = url.to_string();
+        self.loading_remote_urls.insert(url_owned.clone());
+        let tx = self.remote_tx.clone();
 
-    fn pump_remote_image_queue(&mut self) {
-        while self.loading_remote_urls.len() < MAX_CONCURRENT_REMOTE_IMAGES
-            && !self.pending_remote_urls.is_empty()
-        {
-            let url_owned = self.pending_remote_urls.remove(0);
-            if self.remote_textures.contains_key(&url_owned)
-                || self.loading_remote_urls.contains(&url_owned)
-                || self.failed_remote_urls.contains_key(&url_owned)
-            {
-                continue;
-            }
-            self.loading_remote_urls.insert(url_owned.clone());
-            let tx = self.remote_tx.clone();
-            let lang = self.lang;
-
-            thread::spawn(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let bytes = proton_rust::download_remote_image(&url_owned)?;
-                    decode_image_to_rgba(&bytes)
-                }))
-                .unwrap_or_else(|payload| {
-                    Err(i18n::image_decode_panicked(
-                        lang,
-                        &panic_payload_message(payload),
-                    ))
-                });
-                let _ = tx.send((url_owned, outcome));
-            });
-        }
+        thread::spawn(move || {
+            let outcome = (|| -> Result<([usize; 2], Vec<u8>), String> {
+                let bytes = proton_rust::download_remote_image(&url_owned)?;
+                decode_image_to_rgba(&bytes)
+            })();
+            let _ = tx.send((url_owned, outcome));
+        });
     }
 
     fn poll_remote_images(&mut self, ctx: &egui::Context) {
-        let mut received_any = false;
         while let Ok((url, result)) = self.remote_rx.try_recv() {
-            received_any = true;
             self.loading_remote_urls.remove(&url);
             match result {
                 Ok((res, rgba)) => {
@@ -2535,30 +2394,24 @@ impl MailInspectorApp {
                         .rsplit('/')
                         .next()
                         .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| tr(self.lang, "Image distante", "Remote image"))
+                        .unwrap_or("Image distante")
                         .to_string();
                     self.remote_textures.insert(
                         url.clone(),
                         LoadedTexture {
                             label,
-                            info: i18n::image_info_remote(self.lang, res[0], res[1]),
+                            info: format!("{}x{} px · Externe", res[0], res[1]),
                             handle,
                         },
                     );
                 }
                 Err(err) => {
                     eprintln!("[IMG][ERREUR] {url} -> {err}");
-                    if self.failed_remote_urls.len() >= MAX_FAILED_REMOTE_URLS {
-                        if let Some(oldest_key) = self.failed_remote_urls.keys().next().cloned() {
-                            self.failed_remote_urls.remove(&oldest_key);
-                        }
-                    }
                     self.failed_remote_urls.insert(url, err);
                 }
             }
         }
-        self.pump_remote_image_queue();
-        if received_any || !self.loading_remote_urls.is_empty() || !self.pending_remote_urls.is_empty() {
+        if !self.loading_remote_urls.is_empty() {
             ctx.request_repaint();
         }
     }
@@ -2567,7 +2420,7 @@ impl MailInspectorApp {
         if self.inbox_images_dirty {
             self.inbox_images_dirty = false;
             if let Some(mail) = self.inbox.get(self.selected_mail) {
-                self.inbox_view = OpenedMessage::build(ctx, "inbox", &mail.raw_bytes, self.lang);
+                self.inbox_view = OpenedMessage::build(ctx, "inbox", &mail.raw_bytes);
                 if self.auto_load_remote_images {
                     let to_load = self.inbox_view.remote_urls.clone();
                     for url in to_load {
@@ -2581,7 +2434,7 @@ impl MailInspectorApp {
 
         if self.inspector_images_dirty {
             self.inspector_images_dirty = false;
-            self.inspector_view = OpenedMessage::build(ctx, "insp", &self.inspector_raw_bytes, self.lang);
+            self.inspector_view = OpenedMessage::build(ctx, "insp", &self.inspector_raw_bytes);
             if self.auto_load_remote_images {
                 let to_load = self.inspector_view.remote_urls.clone();
                 for url in to_load {
@@ -2591,136 +2444,97 @@ impl MailInspectorApp {
         }
     }
 
-    fn cancel_imap_sync(&mut self) {
-        self.sync_generation = self.sync_generation.wrapping_add(1);
-        self.is_syncing = false;
-        self.sync_rx = None;
-    }
-
     fn start_imap_sync(&mut self) {
         if self.all_accounts_mode {
             self.sync_all_accounts();
             return;
         }
+        if self.is_syncing {
+            return;
+        }
         let Some(account) = self.accounts.get(self.selected_account).cloned() else {
-            let msg = tr(
-                self.lang,
-                "Aucun compte configuré. Ajoute Gmail, GMX ou LaPoste.net dans « Comptes ».",
-                "No account configured. Add Gmail, GMX or LaPoste.net in Accounts.",
-            )
-            .to_string();
+            let msg = "Aucun compte configuré. Ajoute Gmail, GMX ou LaPoste.net dans « Comptes »."
+                .to_string();
             self.last_sync_error = Some(msg.clone());
             self.status = msg;
             self.is_error = true;
             return;
         };
-        if self.is_syncing
-            && self
-                .inbox_account
-                .as_deref()
-                .is_some_and(|a| a.eq_ignore_ascii_case(&account.email))
-        {
-            return;
-        }
 
-        self.cancel_imap_sync();
         if self.inbox_account.as_deref() != Some(account.email.as_str()) {
             self.inbox.clear();
             self.mail_account_map.clear();
             self.selected_mail = 0;
             self.inbox_images_dirty = true;
-            self.clear_multi_select();
         }
         self.inbox_account = Some(account.email.clone());
 
         self.last_sync_error = None;
         self.last_sync_warning = None;
-        let generation = self.sync_generation;
         let (tx, rx) = mpsc::channel();
         self.sync_rx = Some(rx);
         self.is_syncing = true;
         self.is_error = false;
-        self.status = i18n::connecting_imap(self.lang, &account.imap_host, &account.imap_port);
-        let lang = self.lang;
+        self.status = format!(
+            "Connexion IMAP à {}:{}...",
+            account.imap_host, account.imap_port
+        );
 
         thread::spawn(move || {
             let progress_tx = tx.clone();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 fetch_inbox_messages(&account, 25, &|step| {
-                    let _ = progress_tx.send((generation, SyncEvent::Progress(step)));
+                    let _ = progress_tx.send(SyncMessage::Progress(step));
                 })
             }));
             let result = match outcome {
                 Ok(r) => r,
-                Err(payload) => Err(i18n::sync_thread_panicked(
-                    lang,
-                    &panic_payload_message(payload),
-                )),
+                Err(payload) => {
+                    let detail = payload
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "cause inconnue".to_string());
+                    Err(format!("Le thread de synchronisation a planté : {detail}"))
+                }
             };
-            let _ = tx.send((generation, SyncEvent::SingleDone(result)));
+            let _ = tx.send(SyncMessage::Done(result));
         });
     }
 
     fn sync_all_accounts(&mut self) {
-        if self.accounts.is_empty() {
+        if self.accounts.is_empty() || self.is_syncing {
             return;
         }
-        if self.is_syncing && self.all_accounts_mode {
-            return;
-        }
-        self.cancel_imap_sync();
         self.all_accounts_mode = true;
         self.inbox_account = None;
         self.last_sync_error = None;
         self.last_sync_warning = None;
 
         let targets = self.accounts.clone();
-        let total = targets.len();
-        let generation = self.sync_generation;
         let (tx, rx) = mpsc::channel();
         self.sync_rx = Some(rx);
         self.is_syncing = true;
         self.is_error = false;
-        let lang = self.lang;
-        self.status = i18n::syncing_all(lang, total);
+        self.status = format!("Synchronisation globale ({} compte(s))...", targets.len());
 
         thread::spawn(move || {
             let mut merged: Vec<(String, StoredEmail)> = Vec::new();
             let mut warnings: Vec<String> = Vec::new();
-            let mut succeeded_accounts: Vec<String> = Vec::new();
 
-            for (i, acc) in targets.into_iter().enumerate() {
-                let _ = tx.send((
-                    generation,
-                    SyncEvent::Progress(i18n::syncing_account_n(lang, i + 1, total, &acc.email)),
-                ));
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    fetch_inbox_messages(&acc, 15, &|_| {})
-                }));
-                match outcome {
-                    Ok(Ok(res)) => {
-                        succeeded_accounts.push(acc.email.clone());
+            for acc in targets {
+                match fetch_inbox_messages(&acc, 15, &|_| {}) {
+                    Ok(res) => {
                         warnings.extend(res.warnings);
                         for mut m in res.emails {
                             let tag = format!("[{}]", acc.email);
-                            let raw_subj = if m.parsed.subject.trim().is_empty() {
-                                tr(lang, "(Sans objet)", "(No subject)")
-                            } else {
-                                m.parsed.subject.as_str()
-                            };
-                            if !raw_subj.starts_with(&tag) {
-                                let tagged = format!("{tag} {raw_subj}");
-                                m.parsed.subject = tagged;
+                            if !m.parsed.subject.starts_with(&tag) {
+                                m.parsed.subject = format!("{tag} {}", m.parsed.subject);
                             }
                             merged.push((acc.email.clone(), m));
                         }
                     }
-                    Ok(Err(e)) => warnings.push(format!("{} : {e}", acc.email)),
-                    Err(payload) => warnings.push(i18n::account_crash(
-                        lang,
-                        &acc.email,
-                        &panic_payload_message(payload),
-                    )),
+                    Err(e) => warnings.push(format!("{} : {e}", acc.email)),
                 }
             }
 
@@ -2733,80 +2547,132 @@ impl MailInspectorApp {
                 }
             });
 
-            let _ = tx.send((
-                generation,
-                SyncEvent::AllDone {
-                    items: merged,
-                    warnings,
-                    succeeded_accounts,
-                },
-            ));
+            let emails: Vec<StoredEmail> = merged.into_iter().map(|(_, m)| m).collect();
+            let _ = tx.send(SyncMessage::Done(Ok(SyncResult { emails, warnings })));
         });
     }
 
-    fn finish_sync(&mut self, result: Result<SyncResult, String>) {
+    fn finish_sync(&mut self, result: Result<imap_client::SyncResult, String>) {
         self.is_syncing = false;
         self.sync_rx = None;
         match result {
             Ok(res) => {
                 let count = res.emails.len();
-                self.clear_multi_select();
                 self.mail_account_map.clear();
 
-                let display_email = self
-                    .inbox_account
-                    .clone()
-                    .unwrap_or_else(|| "default".to_string());
-                for idx in 0..count {
-                    self.mail_account_map.insert(idx, display_email.clone());
-                }
-                let digests = extract_mail_digests(&res.emails);
-                let ids_only: Vec<&str> = digests.iter().map(|(id, _)| id.as_str()).collect();
-                eprintln!(
-                    "[SYNC_DONE] compte={display_email} emails={} ids={:?}",
-                    res.emails.len(),
-                    ids_only,
-                );
-                let seen_before = self.seen_accounts.len();
-                let keys_before = self.known_mail_keys.len();
-                let new_subjects = register_known_mails(
-                    &mut self.seen_accounts,
-                    &mut self.known_mail_keys,
-                    &display_email,
-                    &digests,
-                );
-                let pruned = prune_known_mail_keys_for_account(
-                    &mut self.known_mail_keys,
-                    &display_email,
-                    MAX_KNOWN_KEYS_PER_ACCOUNT,
-                );
-                if pruned
-                    || self.seen_accounts.len() != seen_before
-                    || self.known_mail_keys.len() != keys_before
-                {
-                    self.save_seen_mails();
-                }
-                let notify_subjects: Vec<String> = if self.accounts.len() > 1 {
-                    new_subjects
-                        .into_iter()
-                        .map(|s| format!("[{display_email}] {s}"))
-                        .collect()
-                } else {
-                    new_subjects
-                };
+                if self.all_accounts_mode {
+                    let mut acc_digests: HashMap<String, Vec<(String, String)>> = HashMap::new();
+                    for (idx, m) in res.emails.iter().enumerate() {
+                        let owner = m
+                            .parsed
+                            .subject
+                            .strip_prefix('[')
+                            .and_then(|s| s.split_once(']'))
+                            .map(|(email, _)| email.to_string())
+                            .or_else(|| {
+                                self.accounts
+                                    .get(self.selected_account)
+                                    .map(|a| a.email.clone())
+                            })
+                            .unwrap_or_else(|| "default".to_string());
+                        self.mail_account_map.insert(idx, owner.clone());
 
-                self.inbox = res.emails.into_iter().map(Arc::new).collect();
-                self.selected_mail = 0;
-                self.inbox_images_dirty = true;
-                self.last_sync_error = None;
-                self.last_sync_warning = if res.warnings.is_empty() {
-                    None
+                        let msg_id = match m.uid {
+                            Some(u) => format!("uid:{u}"),
+                            None => format!("seq:{}", m.uid_or_seq),
+                        };
+                        let subj = if m.parsed.subject.trim().is_empty() {
+                            "(Sans objet)".to_string()
+                        } else {
+                            m.parsed.subject.clone()
+                        };
+                        acc_digests.entry(owner).or_default().push((msg_id, subj));
+                    }
+
+                    let seen_before = self.seen_accounts.len();
+                    let keys_before = self.known_mail_keys.len();
+                    let mut notify_subjects = Vec::new();
+                    for (acc_email, digests) in acc_digests {
+                        let new_subjs = register_known_mails(
+                            &mut self.seen_accounts,
+                            &mut self.known_mail_keys,
+                            &acc_email,
+                            &digests,
+                        );
+                        notify_subjects.extend(new_subjs);
+                    }
+                    if self.seen_accounts.len() != seen_before
+                        || self.known_mail_keys.len() != keys_before
+                    {
+                        self.save_seen_mails();
+                    }
+
+                    self.inbox = res.emails.into_iter().map(Arc::new).collect();
+                    self.selected_mail = 0;
+                    self.inbox_images_dirty = true;
+                    self.last_sync_error = None;
+                    self.last_sync_warning = if res.warnings.is_empty() {
+                        None
+                    } else {
+                        Some(res.warnings.join("\n"))
+                    };
+                    self.is_error = false;
+                    self.status = format!("{count} message(s) regroupé(s) (tous comptes)");
+                    self.notify_new_mails(&notify_subjects);
                 } else {
-                    Some(res.warnings.join("\n"))
-                };
-                self.is_error = false;
-                self.status = i18n::fetched_count(self.lang, count);
-                self.notify_new_mails(&notify_subjects);
+                    let display_email = self
+                        .inbox_account
+                        .clone()
+                        .unwrap_or_else(|| "default".to_string());
+                    for idx in 0..count {
+                        self.mail_account_map.insert(idx, display_email.clone());
+                    }
+                    let digests = extract_mail_digests(&res.emails);
+                    let ids_only: Vec<&str> = digests.iter().map(|(id, _)| id.as_str()).collect();
+                    eprintln!(
+                        "[SYNC_DONE] compte={display_email} emails={} ids={:?}",
+                        res.emails.len(),
+                        ids_only,
+                    );
+                    let seen_before = self.seen_accounts.len();
+                    let keys_before = self.known_mail_keys.len();
+                    let new_subjects = register_known_mails(
+                        &mut self.seen_accounts,
+                        &mut self.known_mail_keys,
+                        &display_email,
+                        &digests,
+                    );
+                    if self.seen_accounts.len() != seen_before
+                        || self.known_mail_keys.len() != keys_before
+                    {
+                        self.save_seen_mails();
+                    }
+                    let notify_subjects: Vec<String> = if self.accounts.len() > 1 {
+                        new_subjects
+                            .into_iter()
+                            .map(|s| format!("[{display_email}] {s}"))
+                            .collect()
+                    } else {
+                        new_subjects
+                    };
+
+                    self.inbox = res.emails.into_iter().map(Arc::new).collect();
+                    self.selected_mail = 0;
+                    self.inbox_images_dirty = true;
+                    self.last_sync_error = None;
+                    self.last_sync_warning = if res.warnings.is_empty() {
+                        None
+                    } else {
+                        Some(res.warnings.join("\n"))
+                    };
+                    self.is_error = false;
+                    self.status = if count == 0 {
+                        "INBOX ouverte : 0 message sur le serveur".to_string()
+                    } else {
+                        format!("{count} message(s) récupéré(s)")
+                    };
+                    self.notify_new_mails(&notify_subjects);
+                }
             }
             Err(err) => {
                 eprintln!("[IMAP][ERREUR] {err}");
@@ -2815,69 +2681,6 @@ impl MailInspectorApp {
                 self.status = err;
             }
         }
-    }
-
-    fn finish_all_sync(
-        &mut self,
-        items: Vec<(String, StoredEmail)>,
-        warnings: Vec<String>,
-        succeeded_accounts: Vec<String>,
-    ) {
-        self.is_syncing = false;
-        self.sync_rx = None;
-        let count = items.len();
-        self.clear_multi_select();
-        self.mail_account_map.clear();
-
-        let mut acc_digests: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        for acc_email in succeeded_accounts {
-            acc_digests.entry(acc_email).or_default();
-        }
-
-        let mut new_inbox: Vec<Arc<StoredEmail>> = Vec::with_capacity(count);
-        for (idx, (owner, m)) in items.into_iter().enumerate() {
-            self.mail_account_map.insert(idx, owner.clone());
-            acc_digests.entry(owner).or_default().push(mail_digest(&m));
-            new_inbox.push(Arc::new(m));
-        }
-
-        let seen_before = self.seen_accounts.len();
-        let keys_before = self.known_mail_keys.len();
-        let mut pruned = false;
-        let mut notify_subjects = Vec::new();
-        for (acc_email, digests) in acc_digests {
-            let new_subjs = register_known_mails(
-                &mut self.seen_accounts,
-                &mut self.known_mail_keys,
-                &acc_email,
-                &digests,
-            );
-            pruned |= prune_known_mail_keys_for_account(
-                &mut self.known_mail_keys,
-                &acc_email,
-                MAX_KNOWN_KEYS_PER_ACCOUNT,
-            );
-            notify_subjects.extend(new_subjs);
-        }
-        if pruned
-            || self.seen_accounts.len() != seen_before
-            || self.known_mail_keys.len() != keys_before
-        {
-            self.save_seen_mails();
-        }
-
-        self.inbox = new_inbox;
-        self.selected_mail = 0;
-        self.inbox_images_dirty = true;
-        self.last_sync_error = None;
-        self.last_sync_warning = if warnings.is_empty() {
-            None
-        } else {
-            Some(warnings.join("\n"))
-        };
-        self.is_error = false;
-        self.status = i18n::merged_count(self.lang, count);
-        self.notify_new_mails(&notify_subjects);
     }
 
     fn poll_imap_sync(&mut self, ctx: &egui::Context) {
@@ -2892,28 +2695,17 @@ impl MailInspectorApp {
                 None => return,
             };
             match polled {
-                Ok((generation, _)) if generation != self.sync_generation => continue,
-                Ok((_, SyncEvent::Progress(step))) => self.status = step,
-                Ok((_, SyncEvent::SingleDone(result))) => {
+                Ok(SyncMessage::Progress(step)) => self.status = step,
+                Ok(SyncMessage::Done(result)) => {
                     self.finish_sync(result);
-                    return;
-                }
-                Ok((_, SyncEvent::AllDone {
-                    items,
-                    warnings,
-                    succeeded_accounts,
-                })) => {
-                    self.finish_all_sync(items, warnings, succeeded_accounts);
                     return;
                 }
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
-                    self.finish_sync(Err(tr(
-                        self.lang,
-                        "La synchronisation s'est interrompue de façon inattendue (voir la console).",
-                        "Sync stopped unexpectedly (see console).",
-                    )
-                    .to_string()));
+                    self.finish_sync(Err(
+                        "La synchronisation s'est interrompue de façon inattendue (voir la console)."
+                            .to_string(),
+                    ));
                     return;
                 }
             }
@@ -2921,7 +2713,7 @@ impl MailInspectorApp {
     }
 
     fn start_bg_check(&mut self, skip_active: bool) {
-        if self.is_bg_checking || (skip_active && self.all_accounts_mode && self.is_syncing) {
+        if self.is_bg_checking {
             return;
         }
         let skip_email = if skip_active && !self.all_accounts_mode {
@@ -2947,7 +2739,6 @@ impl MailInspectorApp {
         let (tx, rx) = mpsc::channel();
         self.bg_check_rx = Some(rx);
         self.is_bg_checking = true;
-        let lang = self.lang;
 
         thread::spawn(move || {
             for account in targets {
@@ -2958,10 +2749,14 @@ impl MailInspectorApp {
                 let result = match outcome {
                     Ok(Ok(res)) => Ok(extract_mail_digests(&res.emails)),
                     Ok(Err(err)) => Err(err),
-                    Err(payload) => Err(i18n::bg_thread_panicked(
-                        lang,
-                        &panic_payload_message(payload),
-                    )),
+                    Err(payload) => {
+                        let detail = payload
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| payload.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "cause inconnue".to_string());
+                        Err(format!("Le thread de vérification a planté : {detail}"))
+                    }
                 };
                 if tx
                     .send(BgCheckMsg {
@@ -3017,13 +2812,7 @@ impl MailInspectorApp {
                         &msg.email,
                         &digests,
                     );
-                    let pruned = prune_known_mail_keys_for_account(
-                        &mut self.known_mail_keys,
-                        &msg.email,
-                        MAX_KNOWN_KEYS_PER_ACCOUNT,
-                    );
-                    if pruned
-                        || self.seen_accounts.len() != seen_before
+                    if self.seen_accounts.len() != seen_before
                         || self.known_mail_keys.len() != keys_before
                     {
                         seen_dirty = true;
@@ -3068,11 +2857,11 @@ impl MailInspectorApp {
                     self.inspector_raw_bytes = bytes;
                     self.parsed = inspect_email(&self.inspector_raw_bytes);
                     self.inspector_images_dirty = true;
-                    self.status = i18n::loaded_path(self.lang, &path.display().to_string());
+                    self.status = format!("Chargé : {}", path.display());
                     self.is_error = false;
                 }
                 Err(err) => {
-                    self.status = i18n::error_fmt(self.lang, &err.to_string());
+                    self.status = format!("Erreur : {err}");
                     self.is_error = true;
                 }
             }
@@ -3083,7 +2872,7 @@ impl MailInspectorApp {
         self.inspector_raw_bytes = self.raw_input.as_bytes().to_vec();
         self.parsed = inspect_email(&self.inspector_raw_bytes);
         self.inspector_images_dirty = true;
-        self.status = tr(self.lang, "Message analysé", "Message analyzed").to_string();
+        self.status = "Message analysé".to_string();
         self.is_error = false;
     }
 
@@ -3097,14 +2886,14 @@ impl MailInspectorApp {
         }
         next.password = current_pass;
         self.draft = next;
-        self.status = i18n::preset_applied(self.lang, preset.label());
+        self.status = format!("Préréglage {} appliqué", preset.label());
         self.is_error = false;
     }
 
     fn save_draft_account(&mut self) {
         let trimmed_email = self.draft.email.trim().to_string();
         if trimmed_email.is_empty() {
-            self.status = tr(self.lang, "Adresse e-mail requise", "Email address required").to_string();
+            self.status = "Adresse e-mail requise".to_string();
             self.is_error = true;
             return;
         }
@@ -3137,7 +2926,7 @@ impl MailInspectorApp {
         }
 
         if self.persist_config() {
-            self.status = i18n::account_saved(self.lang, &trimmed_email);
+            self.status = format!("Compte {trimmed_email} sauvegardé");
             self.is_error = false;
         }
     }
@@ -3155,25 +2944,6 @@ impl MailInspectorApp {
         if seen_removed || self.known_mail_keys.len() != keys_before {
             self.save_seen_mails();
         }
-        let removing_visible = self.all_accounts_mode
-            || self
-                .inbox_account
-                .as_deref()
-                .is_some_and(|a| a.eq_ignore_ascii_case(&removed.email));
-        if removing_visible {
-            self.cancel_imap_sync();
-            self.clear_multi_select();
-            self.inbox.clear();
-            self.mail_account_map.clear();
-            self.inbox_account = None;
-            self.selected_mail = 0;
-            self.inbox_images_dirty = true;
-            self.inbox_scroll.reset_all();
-            self.message_scroll.reset_all();
-        }
-        if self.accounts.len() <= 1 {
-            self.all_accounts_mode = false;
-        }
         if self.selected_account >= self.accounts.len() && !self.accounts.is_empty() {
             self.selected_account = self.accounts.len() - 1;
         } else if self.accounts.is_empty() {
@@ -3186,7 +2956,7 @@ impl MailInspectorApp {
             .unwrap_or_else(|| AccountConfig::from_preset(ProviderPreset::Gmail));
 
         if self.persist_config() {
-            self.status = i18n::account_deleted(self.lang, &removed.email);
+            self.status = format!("Compte {} supprimé", removed.email);
             self.is_error = false;
         }
     }
@@ -3205,7 +2975,7 @@ impl MailInspectorApp {
             &att.bytes,
         ) {
             Ok(path) => {
-                self.status = i18n::saved_path(self.lang, &path.display().to_string());
+                self.status = format!("Enregistré : {}", path.display());
                 self.is_error = false;
             }
             Err(err) => {
@@ -3242,236 +3012,74 @@ impl MailInspectorApp {
         }
         if failures.is_empty() {
             let place = used_dir.map(|d| d.display().to_string()).unwrap_or_default();
-            self.status = i18n::saved_many_ok(self.lang, saved, &place);
+            self.status = format!("{saved} fichier(s) enregistré(s) dans {place}");
             self.is_error = false;
         } else {
-            self.status = i18n::saved_many_err(
-                self.lang,
-                saved,
+            self.status = format!(
+                "{saved} enregistré(s), {} échec(s) : {}",
                 failures.len(),
-                &failures.join(" | "),
+                failures.join(" | ")
             );
             self.is_error = true;
         }
     }
 
-    fn set_timed_status(&mut self, msg: String, duration: Duration) {
-        self.status = msg.clone();
-        self.status_shown = msg;
-        self.status_changed = Instant::now();
-        self.status_expires_at = Some(self.status_changed + duration);
-        self.is_error = false;
-    }
-
-    fn set_error_status(&mut self, msg: String) {
-        self.status = msg.clone();
-        self.status_shown = msg;
-        self.status_changed = Instant::now();
-        self.status_expires_at = None;
-        self.is_error = true;
-    }
-
-    fn clear_status(&mut self) {
-        self.status.clear();
-        self.status_shown.clear();
-        self.status_expires_at = None;
-        self.is_error = false;
-    }
-
-    fn copy_link(&mut self, ctx: &egui::Context, url: &str) {
-        let cleaned = url_opener::clean_url_for_display(url);
-        ctx.copy_text(cleaned);
-        self.set_timed_status(
-            tr(self.lang, "Lien copié dans le presse-papiers", "Link copied to clipboard").to_string(),
-            Duration::from_secs(2),
-        );
-    }
-
-    fn handle_link_interaction(
-        &mut self,
-        ui: &egui::Ui,
-        resp: &egui::Response,
-        url: &str,
-    ) -> bool {
-        if resp.secondary_clicked() {
-            if !self.active_click_blocked() {
-                self.copy_link(ui.ctx(), url);
-            }
-            return false;
-        }
-
-        let block_click = self.active_click_blocked();
-        let press_pos = resp.interact_pointer_pos();
-        if !self.link_hold_consumed && resp.is_pointer_button_down_on() && !block_click {
-            match self.link_hold {
-                Some((id, t, start_pos)) if id == resp.id => {
-                    let moved = press_pos
-                        .map(|p| (p - start_pos).length())
-                        .unwrap_or(0.0);
-                    if moved >= 12.0 {
-                        self.link_hold = None;
-                    } else if t.elapsed() >= Duration::from_millis(500) {
-                        self.link_hold = None;
-                        self.link_hold_consumed = true;
-                        self.copy_link(ui.ctx(), url);
-                        ui.ctx().request_repaint();
-                        return false;
-                    } else {
-                        ui.ctx().request_repaint_after(Duration::from_millis(50));
-                    }
-                }
-                _ => {
-                    if let Some(pos) = press_pos {
-                        self.link_hold = Some((resp.id, Instant::now(), pos));
-                        ui.ctx().request_repaint_after(Duration::from_millis(50));
-                    }
-                }
-            }
-        } else if matches!(self.link_hold, Some((id, _, _)) if id == resp.id) {
-            self.link_hold = None;
-        }
-
-        if resp.clicked() && !self.link_hold_consumed && !block_click {
-            self.link_hold = None;
-            return true;
-        }
-
-        false
-    }
-
-    fn open_mailto(&mut self, data: url_opener::MailtoData) {
-        let mut extra_headers = Vec::new();
-        if !data.cc.is_empty() {
-            extra_headers.push(i18n::cc_prefix(self.lang, &data.cc.join(", ")));
-        }
-        if !data.bcc.is_empty() {
-            extra_headers.push(i18n::bcc_prefix(self.lang, &data.bcc.join(", ")));
-        }
-        let has_extra = !extra_headers.is_empty();
-        let mut body = data.body.unwrap_or_default();
-        if has_extra {
-            let prefix = extra_headers.join("\n");
-            body = if body.is_empty() {
-                prefix
-            } else {
-                format!("{prefix}\n\n{body}")
-            };
-        }
-
-        self.compose = ComposeDraft {
-            to: data.to.join(", "),
-            subject: data.subject.unwrap_or_default(),
-            body,
-            in_reply_to: None,
-            references: None,
-            attachments: Vec::new(),
-        };
-        self.compose_error = None;
-        self.attach_path_input.clear();
-        self.compose_return = self.page;
-        self.compose_is_reply = false;
-        self.page = Page::Compose;
-
-        if has_extra {
-            self.set_timed_status(
-                tr(
-                    self.lang,
-                    "Cc/Cci non gérés nativement : ajoutés au début du message",
-                    "Cc/Bcc not supported natively: added at top of message",
-                )
-                .to_string(),
-                Duration::from_secs(5),
-            );
-        }
-    }
-
-    fn open_link(&mut self, ctx: &egui::Context, url: &str) {
+    fn open_link(&mut self, url: &str) {
         if self.active_click_blocked() {
             return;
         }
-        let target = match url_opener::parse_link(url) {
-            Ok(t) => t,
+        let opened = if dispatch_url_ubuntu_touch(url) { Ok(()) } else { open::that(url) };
+        match opened {
+            Ok(()) => {
+                self.status = "Lien ouvert dans le navigateur".to_string();
+                self.is_error = false;
+            }
             Err(err) => {
-                self.set_error_status(i18n::cannot_open_link(self.lang, &err));
-                return;
-            }
-        };
-
-        match target {
-            url_opener::LinkTarget::Mailto(data) => {
-                self.open_mailto(data);
-            }
-            url_opener::LinkTarget::Http(_) | url_opener::LinkTarget::Tel(_) => {
-                let tx = self.url_open_tx.clone();
-                let ctx = ctx.clone();
-                let lang = self.lang;
-                let msg_ok = match target {
-                    url_opener::LinkTarget::Tel(_) => tr(
-                        lang,
-                        "Numéro transmis au téléphone",
-                        "Number sent to phone app",
-                    ),
-                    _ => tr(
-                        lang,
-                        "Lien ouvert dans le navigateur",
-                        "Link opened in browser",
-                    ),
-                };
-                thread::spawn(move || {
-                    let res = url_opener::open_target(&target)
-                        .map(|()| msg_ok.to_string())
-                        .map_err(|err| i18n::cannot_open_link(lang, &err));
-                    let _ = tx.send(res);
-                    ctx.request_repaint();
-                });
+                self.status = format!("Impossible d'ouvrir le lien ({err})");
+                self.is_error = true;
             }
         }
     }
 
-    fn open_html_in_browser(&mut self, ctx: &egui::Context, raw: &[u8]) {
+    fn open_html_in_browser(&mut self, raw: &[u8]) {
         let Some(html) = build_html_view(raw, self.auto_load_remote_images) else {
-            self.set_error_status(
-                tr(
-                    self.lang,
-                    "Impossible de construire l'affichage HTML de ce message.",
-                    "Cannot build HTML view for this message.",
-                )
-                .to_string(),
-            );
+            self.status = "Impossible de construire l'affichage HTML de ce message.".to_string();
+            self.is_error = true;
             return;
         };
-        let tx = self.url_open_tx.clone();
-        let ctx = ctx.clone();
-        let lang = self.lang;
-        thread::spawn(move || {
-            let res = url_opener::open_html_via_loopback(&html)
-                .map(|()| {
-                    tr(
-                        lang,
-                        "Message ouvert dans le navigateur",
-                        "Message opened in browser",
-                    )
-                    .to_string()
-                })
-                .map_err(|err| i18n::cannot_open_browser(lang, &err));
-            let _ = tx.send(res);
-            ctx.request_repaint();
-        });
-    }
-
-    fn poll_url_open(&mut self, ctx: &egui::Context) {
-        while let Ok(result) = self.url_open_rx.try_recv() {
-            match result {
-                Ok(msg) => self.set_timed_status(msg, Duration::from_secs(3)),
-                Err(err) => self.set_error_status(err),
-            }
+        let dir = std::env::temp_dir().join("proton_rust_view");
+        if let Err(err) = fs::create_dir_all(&dir) {
+            self.status = format!("Impossible de créer {} : {err}", dir.display());
+            self.is_error = true;
+            return;
         }
-        if let Some(deadline) = self.status_expires_at {
-            let now = Instant::now();
-            if now >= deadline {
-                self.clear_status();
-            } else {
-                ctx.request_repaint_after(deadline - now);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        self.html_view_counter += 1;
+        let path = dir.join(format!(
+            "message_{}_{}.html",
+            std::process::id(),
+            self.html_view_counter
+        ));
+        if let Err(err) = fs::write(&path, html) {
+            self.status = format!("Impossible d'écrire {} : {err}", path.display());
+            self.is_error = true;
+            return;
+        }
+        match open::that(&path) {
+            Ok(()) => {
+                self.status = "Message ouvert dans le navigateur".to_string();
+                self.is_error = false;
+            }
+            Err(err) => {
+                self.status = format!(
+                    "Impossible d'ouvrir le navigateur ({err}). Fichier : {}",
+                    path.display()
+                );
+                self.is_error = true;
             }
         }
     }
@@ -3510,25 +3118,26 @@ impl MailInspectorApp {
             let resp = ui.add(
                 egui::Image::from_texture((handle.id(), display)).sense(egui::Sense::click()),
             );
-            if let Some(url) = link {
-                if self.handle_link_interaction(ui, &resp, url) {
-                    self.open_link(ui.ctx(), url);
+            if resp.clicked() {
+                match link {
+                    Some(url) => self.open_link(url),
+                    None => {
+                        let name = if alt.is_empty() {
+                            "Image".to_string()
+                        } else {
+                            alt.to_string()
+                        };
+                        self.open_image(name, handle, None, "image".to_string());
+                    }
                 }
-            } else if resp.clicked() {
-                let name = if alt.is_empty() {
-                    "Image".to_string()
-                } else {
-                    alt.to_string()
-                };
-                self.open_image(name, handle, None, "image".to_string());
             }
             return;
         }
 
         let text = if self.loading_remote_urls.contains(src) {
-            tr(self.lang, "[chargement de l'image…]", "[loading image…]").to_string()
+            "[chargement de l'image…]".to_string()
         } else if self.failed_remote_urls.contains_key(src) {
-            tr(self.lang, "[image indisponible]", "[image unavailable]").to_string()
+            "[image indisponible]".to_string()
         } else if !alt.is_empty() {
             format!("[{alt}]")
         } else {
@@ -3547,7 +3156,7 @@ impl MailInspectorApp {
 
         if view.blocks.is_empty() {
             let content = if fallback_text.trim().is_empty() {
-                tr(self.lang, "(Message sans texte)", "(Empty message)")
+                "(Message sans texte)"
             } else {
                 fallback_text
             };
@@ -3574,21 +3183,14 @@ impl MailInspectorApp {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
-                        RichText::new(i18n::remote_images_pending(self.lang, pending))
+                        RichText::new(format!("{pending} image(s) externe(s) non chargée(s)"))
                             .size(13.0)
                             .color(Color32::from_rgb(196, 206, 224)),
                     );
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new(tr(
-                                    self.lang,
-                                    "Afficher les images",
-                                    "Show images",
-                                ))
-                                .size(14.0),
-                            )
-                            .min_size(egui::vec2(ui.available_width(), 40.0)),
+                            egui::Button::new(RichText::new("Afficher les images").size(14.0))
+                                .min_size(egui::vec2(ui.available_width(), 40.0)),
                         )
                         .clicked()
                         && !self.active_click_blocked()
@@ -3839,10 +3441,8 @@ impl MailInspectorApp {
             let resp = ui
                 .with_layout(egui::Layout::top_down(halign), |ui| ui.add(label))
                 .inner;
-            if let Some(url) = link.as_deref() {
-                if self.handle_link_interaction(ui, &resp, url) {
-                    self.open_link(ui.ctx(), url);
-                }
+            if let (Some(url), true) = (link.as_deref(), resp.clicked()) {
+                self.open_link(url);
             }
             return;
         }
@@ -3881,8 +3481,8 @@ impl MailInspectorApp {
                                 rt = rt.color(link_color).underline();
                                 ui.add(egui::Label::new(rt).sense(egui::Sense::click()))
                             };
-                            if self.handle_link_interaction(ui, &resp, url) {
-                                self.open_link(ui.ctx(), url);
+                            if resp.clicked() {
+                                self.open_link(url);
                             }
                         } else {
                             let color = if *bold || heading > 0 {
@@ -3918,7 +3518,7 @@ impl MailInspectorApp {
         ui.add_space(8.0);
 
         ui.label(
-            RichText::new(i18n::attachments_header(self.lang, visible.len()))
+            RichText::new(format!("PIÈCES JOINTES ({})", visible.len()))
                 .size(12.0)
                 .strong()
                 .color(pal::TEXT_DIM),
@@ -3928,7 +3528,7 @@ impl MailInspectorApp {
         if visible.len() > 1
             && ui
                 .add(
-                    egui::Button::new(RichText::new(tr(self.lang, "Tout enregistrer", "Save all")).size(14.0))
+                    egui::Button::new(RichText::new("Tout enregistrer").size(14.0))
                         .min_size(egui::vec2(ui.available_width(), 40.0)),
                 )
                 .clicked()
@@ -3994,7 +3594,7 @@ impl MailInspectorApp {
                             && ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(tr(self.lang, "Afficher", "View")).size(14.0).strong(),
+                                        RichText::new("Afficher").size(14.0).strong(),
                                     )
                                     .fill(pal::ACCENT_BG)
                                     .stroke(Stroke::NONE)
@@ -4015,7 +3615,7 @@ impl MailInspectorApp {
                         }
                         if ui
                             .add(
-                                egui::Button::new(RichText::new(tr(self.lang, "Enregistrer", "Save")).size(14.0))
+                                egui::Button::new(RichText::new("Enregistrer").size(14.0))
                                     .min_size(egui::vec2(w, 40.0)),
                             )
                             .clicked()
@@ -4055,18 +3655,13 @@ impl MailInspectorApp {
             return;
         };
         let Some(uid) = mail.uid else {
-            self.status = tr(
-                self.lang,
-                "Ce message ne vient pas d'un serveur : suppression impossible.",
-                "This message is not from a server: cannot delete.",
-            )
-            .to_string();
+            self.status =
+                "Ce message ne vient pas d'un serveur : suppression impossible.".to_string();
             self.is_error = true;
             return;
         };
         let Some(account) = self.current_account() else {
-            self.status =
-                tr(self.lang, "Aucun compte configuré.", "No account configured.").to_string();
+            self.status = "Aucun compte configuré.".to_string();
             self.is_error = true;
             return;
         };
@@ -4075,23 +3670,16 @@ impl MailInspectorApp {
         self.delete_rx = Some(rx);
         self.is_deleting = true;
         self.is_error = false;
-        self.status = tr(self.lang, "Suppression en cours...", "Deleting...").to_string();
+        self.status = "Suppression en cours...".to_string();
 
         let validity = mail.uid_validity;
         let email = account.email.clone();
-        let lang = self.lang;
         thread::spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 delete_inbox_message(&account, uid, validity)
             }));
-            let result = outcome.unwrap_or_else(|_| {
-                Err(tr(
-                    lang,
-                    "La suppression a planté (voir la console).",
-                    "Delete crashed (see console).",
-                )
-                .to_string())
-            });
+            let result = outcome
+                .unwrap_or_else(|_| Err("La suppression a planté (voir la console).".to_string()));
             let _ = tx.send(DeleteMsg {
                 uid,
                 account: email,
@@ -4127,14 +3715,11 @@ impl MailInspectorApp {
                 self.is_error = false;
                 self.status = match outcome {
                     DeleteOutcome::MovedToTrash(folder) => {
-                        i18n::moved_to_trash(self.lang, &folder)
+                        format!("Message déplacé vers « {folder} »")
                     }
-                    DeleteOutcome::DeletedPermanently => tr(
-                        self.lang,
-                        "Message supprimé définitivement (aucune corbeille trouvée)",
-                        "Message permanently deleted (no Trash folder found)",
-                    )
-                    .to_string(),
+                    DeleteOutcome::DeletedPermanently => {
+                        "Message supprimé définitivement (aucune corbeille trouvée)".to_string()
+                    }
                 };
             }
             Err(err) => {
@@ -4168,7 +3753,6 @@ impl MailInspectorApp {
         self.multi_select = true;
         self.selected_indices.insert(idx);
         self.avatar_hold = None;
-        self.avatar_hold_consumed = true;
     }
 
     fn start_bulk_delete(&mut self) {
@@ -4194,12 +3778,7 @@ impl MailInspectorApp {
             jobs.push((uid, mail.uid_validity, account));
         }
         if jobs.is_empty() {
-            self.status = tr(
-                self.lang,
-                "Aucun message supprimable dans la sélection.",
-                "No deletable messages in selection.",
-            )
-            .to_string();
+            self.status = "Aucun message supprimable dans la sélection.".to_string();
             self.is_error = true;
             self.clear_multi_select();
             return;
@@ -4209,8 +3788,7 @@ impl MailInspectorApp {
         self.bulk_delete_rx = Some(rx);
         self.is_deleting = true;
         self.is_error = false;
-        let lang = self.lang;
-        self.status = i18n::deleting_count(lang, jobs.len());
+        self.status = format!("Suppression de {} message(s)...", jobs.len());
 
         thread::spawn(move || {
             let mut results = Vec::with_capacity(jobs.len());
@@ -4220,12 +3798,7 @@ impl MailInspectorApp {
                     delete_inbox_message(&account, uid, validity)
                 }));
                 let result = outcome.unwrap_or_else(|_| {
-                    Err(tr(
-                        lang,
-                        "La suppression a planté (voir la console).",
-                        "Delete crashed (see console).",
-                    )
-                    .to_string())
+                    Err("La suppression a planté (voir la console).".to_string())
                 });
                 results.push((uid, email, result));
             }
@@ -4269,13 +3842,13 @@ impl MailInspectorApp {
         if let Some(e) = err_msg {
             self.is_error = true;
             self.status = if ok > 0 {
-                i18n::bulk_delete_partial(self.lang, ok, &e)
+                format!("{ok} supprimé(s), erreur : {e}")
             } else {
-                i18n::bulk_delete_failed(self.lang, &e)
+                format!("Suppression échouée : {e}")
             };
         } else {
             self.is_error = false;
-            self.status = i18n::bulk_delete_ok(self.lang, ok);
+            self.status = format!("{ok} message(s) supprimé(s)");
         }
     }
 
@@ -4302,7 +3875,6 @@ impl MailInspectorApp {
     fn start_new_message(&mut self) {
         self.compose = ComposeDraft::default();
         self.compose_error = None;
-        self.attach_path_input.clear();
         self.compose_return = Page::Inbox;
         self.compose_is_reply = false;
         self.page = Page::Compose;
@@ -4328,21 +3900,18 @@ impl MailInspectorApp {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or_else(|| tr(self.lang, "fichier", "file"))
+            .unwrap_or("fichier")
             .to_string();
         let meta = match fs::metadata(path) {
             Ok(m) => m,
             Err(err) => {
-                self.compose_error = Some(i18n::cannot_read_path(
-                    self.lang,
-                    &path.display().to_string(),
-                    &err.to_string(),
-                ));
+                self.compose_error =
+                    Some(format!("Impossible de lire {} : {err}", path.display()));
                 return;
             }
         };
         if !meta.is_file() {
-            self.compose_error = Some(i18n::not_a_file(self.lang, &path.display().to_string()));
+            self.compose_error = Some(format!("{} n'est pas un fichier.", path.display()));
             return;
         }
         let total: usize = self.compose.attachments.iter().map(|a| a.bytes.len()).sum();
@@ -4353,49 +3922,16 @@ impl MailInspectorApp {
         match fs::read(path) {
             Ok(bytes) => self.add_attachment_bytes(name, bytes),
             Err(err) => {
-                self.compose_error = Some(i18n::cannot_read_path(
-                    self.lang,
-                    &path.display().to_string(),
-                    &err.to_string(),
-                ));
+                self.compose_error =
+                    Some(format!("Impossible de lire {} : {err}", path.display()));
             }
         }
     }
 
     fn pick_attachments(&mut self) {
-        let mut dialog = rfd::FileDialog::new();
-        if let Some(dir) = dirs::download_dir() {
-            dialog = dialog.set_directory(dir);
-        }
-        if let Some(paths) = dialog.pick_files() {
-            for p in paths {
-                self.add_attachment_from_path(&p);
-            }
-        }
+        self.file_picker = Some(filepicker::FilePicker::default());
     }
 
-    fn add_attachment_from_typed_path(&mut self) {
-        let raw = self
-            .attach_path_input
-            .trim()
-            .trim_matches(['"', '\''])
-            .to_string();
-        if raw.is_empty() {
-            return;
-        }
-        let path = if let Some(rest) = raw.strip_prefix("~/") {
-            dirs::home_dir()
-                .map(|h| h.join(rest))
-                .unwrap_or_else(|| PathBuf::from(&raw))
-        } else {
-            PathBuf::from(&raw)
-        };
-        let before = self.compose.attachments.len();
-        self.add_attachment_from_path(&path);
-        if self.compose.attachments.len() > before {
-            self.attach_path_input.clear();
-        }
-    }
 
     fn start_send(&mut self) {
         if self.is_sending {
@@ -4403,25 +3939,12 @@ impl MailInspectorApp {
         }
         let to = self.compose.to.trim().to_string();
         if !to.contains('@') {
-            self.compose_error = Some(
-                tr(
-                    self.lang,
-                    "Destinataire invalide : renseigne une adresse e-mail.",
-                    "Invalid recipient: enter an email address.",
-                )
-                .to_string(),
-            );
+            self.compose_error =
+                Some("Destinataire invalide : renseigne une adresse e-mail.".to_string());
             return;
         }
         let Some(account) = self.current_account() else {
-            self.compose_error = Some(
-                tr(
-                    self.lang,
-                    "Aucun compte configuré pour envoyer.",
-                    "No account configured to send.",
-                )
-                .to_string(),
-            );
+            self.compose_error = Some("Aucun compte configuré pour envoyer.".to_string());
             return;
         };
 
@@ -4439,21 +3962,14 @@ impl MailInspectorApp {
         self.is_sending = true;
         self.compose_error = None;
         self.is_error = false;
-        let lang = self.lang;
-        self.status = tr(lang, "Envoi en cours...", "Sending...").to_string();
+        self.status = "Envoi en cours...".to_string();
 
         thread::spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 send_mail(&account, &mail)
             }));
-            let result = outcome.unwrap_or_else(|_| {
-                Err(tr(
-                    lang,
-                    "L'envoi a planté (voir la console).",
-                    "Send crashed (see console).",
-                )
-                .to_string())
-            });
+            let result =
+                outcome.unwrap_or_else(|_| Err("L'envoi a planté (voir la console).".to_string()));
             let _ = tx.send(result);
         });
     }
@@ -4482,7 +3998,7 @@ impl MailInspectorApp {
                 self.status.clear();
             }
             Err(err) => {
-                self.status = i18n::cannot_display_pdf(self.lang, &name, &err);
+                self.status = format!("Impossible d'afficher « {name} » : {err}");
                 self.is_error = true;
             }
         }
@@ -4630,7 +4146,10 @@ impl MailInspectorApp {
                     ui.spacing_mut().item_spacing.y = 10.0;
                     if st.truncated {
                         ui.label(
-                            RichText::new(i18n::pdf_truncated(self.lang, pdfview::MAX_PAGES))
+                            RichText::new(format!(
+                                "Seules les {} premières pages sont affichées.",
+                                pdfview::MAX_PAGES
+                            ))
                             .size(12.0)
                             .color(pal::TEXT_DIM),
                         );
@@ -4689,7 +4208,7 @@ impl MailInspectorApp {
                                     ui.painter().text(
                                         rect.center(),
                                         egui::Align2::CENTER_CENTER,
-                                        tr(self.lang, "Chargement de la page...", "Loading page..."),
+                                        "Chargement de la page...",
                                         egui::FontId::proportional(13.0),
                                         Color32::from_rgb(120, 120, 120),
                                     );
@@ -4711,7 +4230,6 @@ impl MailInspectorApp {
 
     fn poll_background_ops(&mut self, ctx: &egui::Context) {
         self.poll_pdf(ctx);
-        self.poll_url_open(ctx);
         if let Some(rx) = &self.delete_rx {
             match rx.try_recv() {
                 Ok(msg) => self.finish_delete(msg),
@@ -4719,12 +4237,8 @@ impl MailInspectorApp {
                 Err(TryRecvError::Disconnected) => {
                     self.is_deleting = false;
                     self.delete_rx = None;
-                    self.status = tr(
-                        self.lang,
-                        "La suppression s'est interrompue de façon inattendue.",
-                        "Delete stopped unexpectedly.",
-                    )
-                    .to_string();
+                    self.status =
+                        "La suppression s'est interrompue de façon inattendue.".to_string();
                     self.is_error = true;
                 }
             }
@@ -4736,7 +4250,7 @@ impl MailInspectorApp {
                 Err(TryRecvError::Disconnected) => {
                     self.is_deleting = false;
                     self.bulk_delete_rx = None;
-                    self.status = tr(self.lang, "Suppression multiple interrompue.", "Bulk delete interrupted.").to_string();
+                    self.status = "Suppression multiple interrompue.".to_string();
                     self.is_error = true;
                 }
             }
@@ -4749,14 +4263,12 @@ impl MailInspectorApp {
                     self.send_rx = None;
                     self.compose_error = None;
                     self.is_error = false;
-                    self.status = tr(self.lang, "Message envoyé", "Message sent").to_string();
+                    self.status = "Message envoyé".to_string();
                     self.compose = ComposeDraft::default();
                     self.page = if self.compose_return == Page::Message
                         && self.inbox.get(self.selected_mail).is_some()
                     {
                         Page::Message
-                    } else if self.compose_return == Page::Inspector {
-                        Page::Inspector
                     } else {
                         Page::Inbox
                     };
@@ -4773,14 +4285,8 @@ impl MailInspectorApp {
                 Err(TryRecvError::Disconnected) => {
                     self.is_sending = false;
                     self.send_rx = None;
-                    self.compose_error = Some(
-                        tr(
-                            self.lang,
-                            "L'envoi s'est interrompu de façon inattendue.",
-                            "Send stopped unexpectedly.",
-                        )
-                        .to_string(),
-                    );
+                    self.compose_error =
+                        Some("L'envoi s'est interrompu de façon inattendue.".to_string());
                     self.is_error = true;
                 }
             }
@@ -4791,7 +4297,6 @@ impl MailInspectorApp {
         if idx >= self.accounts.len() {
             return;
         }
-        self.cancel_imap_sync();
         self.clear_multi_select();
         self.all_accounts_mode = false;
         self.selected_account = idx;
@@ -4813,7 +4318,6 @@ impl MailInspectorApp {
         if self.status != self.status_shown {
             self.status_shown = self.status.clone();
             self.status_changed = Instant::now();
-            self.status_expires_at = None;
         }
 
         ui.horizontal(|ui| {
@@ -4823,28 +4327,24 @@ impl MailInspectorApp {
                     if self.multi_select {
                         let n = self.selected_indices.len();
                         if icon_button(ui, Icon::Back, true)
-                            .on_hover_text(tr(
-                                self.lang,
-                                "Annuler la sélection",
-                                "Cancel selection",
-                            ))
+                            .on_hover_text("Annuler la sélection")
                             .clicked()
                         {
                             self.clear_multi_select();
                         }
                         ui.label(
-                            RichText::new(i18n::selected_count(self.lang, n))
-                                .size(16.0)
-                                .strong(),
+                            RichText::new(if n == 0 {
+                                "Sélection".to_string()
+                            } else {
+                                format!("{n} sélectionné(s)")
+                            })
+                            .size(16.0)
+                            .strong(),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let can_del = n > 0 && !self.is_deleting;
                             if icon_button(ui, Icon::Trash, can_del)
-                                .on_hover_text(tr(
-                                    self.lang,
-                                    "Supprimer la sélection",
-                                    "Delete selection",
-                                ))
+                                .on_hover_text("Supprimer la sélection")
                                 .clicked()
                             {
                                 self.confirm_bulk_delete = true;
@@ -4852,11 +4352,9 @@ impl MailInspectorApp {
                             if ui
                                 .add_enabled(
                                     !self.inbox.is_empty(),
-                                    egui::Button::new(
-                                        RichText::new(tr(self.lang, "Tout", "All")).size(13.0),
-                                    ),
+                                    egui::Button::new(RichText::new("Tout").size(13.0)),
                                 )
-                                .on_hover_text(tr(self.lang, "Tout sélectionner", "Select all"))
+                                .on_hover_text("Tout sélectionner")
                                 .clicked()
                             {
                                 self.selected_indices = (0..self.inbox.len()).collect();
@@ -4875,18 +4373,11 @@ impl MailInspectorApp {
                             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                             .show(|ui| {
                                 ui.set_min_width(220.0);
-                                if ui.button(tr(self.lang, "Comptes", "Accounts")).clicked() {
+                                if ui.button("Comptes").clicked() {
                                     self.page = Page::Accounts;
                                     ui.close();
                                 }
-                                if ui
-                                    .button(tr(
-                                        self.lang,
-                                        "Sélection multiple",
-                                        "Multi-select",
-                                    ))
-                                    .clicked()
-                                {
+                                if ui.button("Sélection multiple").clicked() {
                                     self.multi_select = true;
                                     self.selected_indices.clear();
                                     self.avatar_hold = None;
@@ -4894,21 +4385,9 @@ impl MailInspectorApp {
                                 }
                                 ui.separator();
                                 let vk_label = match self.vk_mode {
-                                    VkMode::Auto => tr(
-                                        self.lang,
-                                        "Clavier à l'écran : auto",
-                                        "On-screen keyboard: auto",
-                                    ),
-                                    VkMode::Always => tr(
-                                        self.lang,
-                                        "Clavier à l'écran : toujours",
-                                        "On-screen keyboard: always",
-                                    ),
-                                    VkMode::Never => tr(
-                                        self.lang,
-                                        "Clavier à l'écran : jamais",
-                                        "On-screen keyboard: never",
-                                    ),
+                                    VkMode::Auto => "Clavier à l'écran : auto",
+                                    VkMode::Always => "Clavier à l'écran : toujours",
+                                    VkMode::Never => "Clavier à l'écran : jamais",
                                 };
                                 if ui.button(vk_label).clicked() {
                                     self.vk_mode = match self.vk_mode {
@@ -4918,61 +4397,35 @@ impl MailInspectorApp {
                                     };
                                 }
                                 ui.separator();
-                                ui.menu_button(
-                                    tr(self.lang, "Vérification auto", "Auto-check"),
-                                    |ui| {
-                                        for (secs, label) in [
-                                            (0u64, tr(self.lang, "Désactivée", "Disabled")),
-                                            (60, "1 min"),
-                                            (180, "3 min"),
-                                            (300, "5 min"),
-                                            (600, "10 min"),
-                                            (900, "15 min"),
-                                            (1800, "30 min"),
-                                        ] {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.poll_interval_secs,
-                                                    secs,
-                                                    label,
-                                                )
-                                                .clicked()
-                                            {
-                                                self.last_auto_check = Instant::now();
-                                                self.save_poll_interval();
-                                                ui.close();
-                                            }
-                                        }
-                                    },
-                                );
-                                ui.menu_button(tr(self.lang, "Langue", "Language"), |ui| {
-                                    let mut new_pref: Option<LangPref> = None;
-                                    for (pref, label) in [
-                                        (LangPref::Auto, i18n::lang_auto_label(self.lang)),
-                                        (LangPref::Fr, "Français"),
-                                        (LangPref::En, "English"),
+                                ui.menu_button("Vérification auto", |ui| {
+                                    for (secs, label) in [
+                                        (0u64, "Désactivée"),
+                                        (60, "1 min"),
+                                        (180, "3 min"),
+                                        (300, "5 min"),
+                                        (600, "10 min"),
+                                        (900, "15 min"),
+                                        (1800, "30 min"),
                                     ] {
                                         if ui
-                                            .selectable_label(self.lang_pref == pref, label)
+                                            .selectable_value(
+                                                &mut self.poll_interval_secs,
+                                                secs,
+                                                label,
+                                            )
                                             .clicked()
                                         {
-                                            new_pref = Some(pref);
+                                            self.last_auto_check = Instant::now();
+                                            self.save_poll_interval();
                                             ui.close();
                                         }
-                                    }
-                                    if let Some(pref) = new_pref {
-                                        self.set_lang_pref(pref);
                                     }
                                 });
                                 ui.separator();
                                 ui.label(
-                                    RichText::new(tr(
-                                        self.lang,
-                                        "Taille de l'interface",
-                                        "UI scale",
-                                    ))
-                                    .size(12.0)
-                                    .color(pal::TEXT_DIM),
+                                    RichText::new("Taille de l'interface")
+                                        .size(12.0)
+                                        .color(pal::TEXT_DIM),
                                 );
                                 ui.horizontal(|ui| {
                                     let mut changed = false;
@@ -4997,7 +4450,7 @@ impl MailInspectorApp {
                             });
 
                         if icon_button(ui, Icon::Compose, !self.accounts.is_empty())
-                            .on_hover_text(tr(self.lang, "Nouveau message", "New message"))
+                            .on_hover_text("Nouveau message")
                             .clicked()
                         {
                             self.start_new_message();
@@ -5005,14 +4458,12 @@ impl MailInspectorApp {
 
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             let selected_text = if self.all_accounts_mode {
-                                tr(self.lang, "Tous les comptes", "All accounts").to_string()
+                                "Tous les comptes".to_string()
                             } else {
                                 self.accounts
                                     .get(self.selected_account)
                                     .map(|a| a.email.clone())
-                                    .unwrap_or_else(|| {
-                                        tr(self.lang, "Aucune boîte", "No account").to_string()
-                                    })
+                                    .unwrap_or_else(|| "Aucune boîte".to_string())
                             };
                             egui::ComboBox::from_id_salt("account_picker")
                                 .selected_text(RichText::new(selected_text).size(15.0).strong())
@@ -5022,7 +4473,7 @@ impl MailInspectorApp {
                                         && ui
                                             .selectable_label(
                                                 self.all_accounts_mode,
-                                                tr(self.lang, "Tous les comptes", "All accounts"),
+                                                "Tous les comptes",
                                             )
                                             .clicked()
                                     {
@@ -5045,14 +4496,7 @@ impl MailInspectorApp {
                                     }
                                     ui.separator();
                                     if ui
-                                        .selectable_label(
-                                            false,
-                                            tr(
-                                                self.lang,
-                                                "Gérer les comptes...",
-                                                "Manage accounts...",
-                                            ),
-                                        )
+                                        .selectable_label(false, "Gérer les comptes...")
                                         .clicked()
                                     {
                                         open_accounts = true;
@@ -5062,9 +4506,6 @@ impl MailInspectorApp {
                     });
 
                     if select_all {
-                        if !self.all_accounts_mode {
-                            self.cancel_imap_sync();
-                        }
                         self.sync_all_accounts();
                     }
                     if let Some(i) = chosen {
@@ -5077,7 +4518,7 @@ impl MailInspectorApp {
                 }
                 Page::Message => {
                     if icon_button(ui, Icon::Back, true)
-                        .on_hover_text(tr(self.lang, "Retour", "Back"))
+                        .on_hover_text("Retour")
                         .clicked()
                     {
                         self.page = Page::Inbox;
@@ -5100,34 +4541,20 @@ impl MailInspectorApp {
                                 let Some(current) = current.clone() else {
                                     return;
                                 };
-                                if ui
-                                    .button(tr(
-                                        self.lang,
-                                        "Ouvrir dans le navigateur",
-                                        "Open in browser",
-                                    ))
-                                    .clicked()
-                                {
+                                if ui.button("Ouvrir dans le navigateur").clicked() {
                                     ui.close();
-                                    self.open_html_in_browser(ui.ctx(), &current.raw_bytes);
+                                    self.open_html_in_browser(&current.raw_bytes);
                                 }
                                 let toggle = if self.show_raw_in_inbox {
-                                    tr(self.lang, "Afficher le message", "Show message")
+                                    "Afficher le message"
                                 } else {
-                                    tr(self.lang, "Voir la source .eml", "View .eml source")
+                                    "Voir la source .eml"
                                 };
                                 if ui.button(toggle).clicked() {
                                     self.show_raw_in_inbox = !self.show_raw_in_inbox;
                                     ui.close();
                                 }
-                                if ui
-                                    .button(tr(
-                                        self.lang,
-                                        "Ouvrir dans l'inspecteur",
-                                        "Open in inspector",
-                                    ))
-                                    .clicked()
-                                {
+                                if ui.button("Ouvrir dans l'inspecteur").clicked() {
                                     self.raw_input = current.raw_text.clone();
                                     self.inspector_raw_bytes = current.raw_bytes.clone();
                                     self.parsed = current.parsed.clone();
@@ -5139,11 +4566,7 @@ impl MailInspectorApp {
                                 if ui
                                     .checkbox(
                                         &mut self.auto_load_remote_images,
-                                        tr(
-                                            self.lang,
-                                            "Charger les images externes",
-                                            "Load remote images",
-                                        ),
+                                        "Charger les images externes",
                                     )
                                     .changed()
                                 {
@@ -5155,13 +4578,13 @@ impl MailInspectorApp {
                             });
 
                         if icon_button(ui, Icon::Trash, can_delete)
-                            .on_hover_text(tr(self.lang, "Supprimer", "Delete"))
+                            .on_hover_text("Supprimer")
                             .clicked()
                         {
                             self.confirm_delete = true;
                         }
                         if icon_button(ui, Icon::Reply, can_reply)
-                            .on_hover_text(tr(self.lang, "Répondre", "Reply"))
+                            .on_hover_text("Répondre")
                             .clicked()
                         {
                             self.start_reply();
@@ -5170,7 +4593,7 @@ impl MailInspectorApp {
                 }
                 Page::Compose => {
                     if icon_button(ui, Icon::Back, true)
-                        .on_hover_text(tr(self.lang, "Annuler", "Cancel"))
+                        .on_hover_text("Annuler")
                         .clicked()
                     {
                         self.page = self.compose_return;
@@ -5178,9 +4601,9 @@ impl MailInspectorApp {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(if self.compose_is_reply {
-                            tr(self.lang, "Réponse", "Reply")
+                            "Réponse"
                         } else {
-                            tr(self.lang, "Nouveau message", "New message")
+                            "Nouveau message"
                         })
                         .size(16.0)
                         .strong()
@@ -5189,9 +4612,9 @@ impl MailInspectorApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(4.0);
                         let label = if self.is_sending {
-                            tr(self.lang, "Envoi...", "Sending...")
+                            "Envoi..."
                         } else {
-                            tr(self.lang, "Envoyer", "Send")
+                            "Envoyer"
                         };
                         if ui
                             .add_enabled(
@@ -5215,7 +4638,7 @@ impl MailInspectorApp {
                 }
                 Page::ImageViewer => {
                     if icon_button(ui, Icon::Back, true)
-                        .on_hover_text(tr(self.lang, "Retour", "Back"))
+                        .on_hover_text("Retour")
                         .clicked()
                     {
                         self.close_image();
@@ -5225,10 +4648,7 @@ impl MailInspectorApp {
                         if let Some(st) = self.image_view.as_mut() {
                             if let Some(bytes) = &st.bytes {
                                 if ui
-                                    .add(egui::Button::new(
-                                        RichText::new(tr(self.lang, "Enregistrer", "Save"))
-                                            .size(13.5),
-                                    ))
+                                    .add(egui::Button::new(RichText::new("Enregistrer").size(13.5)))
                                     .clicked()
                                 {
                                     save = Some(MailAttachment {
@@ -5272,7 +4692,7 @@ impl MailInspectorApp {
                 }
                 Page::PdfViewer => {
                     if icon_button(ui, Icon::Back, true)
-                        .on_hover_text(tr(self.lang, "Retour", "Back"))
+                        .on_hover_text("Retour")
                         .clicked()
                     {
                         self.close_pdf();
@@ -5282,10 +4702,7 @@ impl MailInspectorApp {
                         if let Some(st) = self.pdf.as_mut() {
                             if let Some(bytes) = Some(&st.bytes) {
                                 if ui
-                                    .add(egui::Button::new(
-                                        RichText::new(tr(self.lang, "Enregistrer", "Save"))
-                                            .size(13.5),
-                                    ))
+                                    .add(egui::Button::new(RichText::new("Enregistrer").size(13.5)))
                                     .clicked()
                                 {
                                     save = Some(MailAttachment {
@@ -5329,7 +4746,7 @@ impl MailInspectorApp {
                 }
                 Page::Accounts | Page::Inspector => {
                     if icon_button(ui, Icon::Back, true)
-                        .on_hover_text(tr(self.lang, "Retour", "Back"))
+                        .on_hover_text("Retour")
                         .clicked()
                     {
                         self.page = Page::Inbox;
@@ -5337,9 +4754,9 @@ impl MailInspectorApp {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(if page == Page::Accounts {
-                            tr(self.lang, "Comptes", "Accounts")
+                            "Comptes"
                         } else {
-                            tr(self.lang, "Inspecteur .eml", ".eml Inspector")
+                            "Inspecteur .eml"
                         })
                         .size(16.0)
                         .strong()
@@ -5359,15 +4776,10 @@ impl MailInspectorApp {
             } else {
                 pal::TEXT_DIM
             };
-            let resp = ui.add(
-                egui::Label::new(RichText::new(&self.status).size(11.5).color(color))
-                    .truncate()
-                    .sense(egui::Sense::click()),
+            ui.add(
+                egui::Label::new(RichText::new(&self.status).size(11.5).color(color)).truncate(),
             );
-            if resp.clicked() {
-                self.clear_status();
-            }
-            if recent && !busy && !self.is_error && self.status_expires_at.is_none() {
+            if recent && !busy && !self.is_error {
                 ui.ctx().request_repaint_after(Duration::from_millis(1000));
             }
         }
@@ -5387,17 +4799,15 @@ impl MailInspectorApp {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
-                        RichText::new(i18n::confirm_delete_many(self.lang, n))
+                        RichText::new(format!("Supprimer {n} message(s) ?"))
                             .size(15.0)
                             .strong()
                             .color(Color32::from_rgb(254, 226, 226)),
                     );
                     ui.add(egui::Label::new(
-                        RichText::new(tr(
-                            self.lang,
+                        RichText::new(
                             "Ils seront déplacés vers la Corbeille du serveur, ou supprimés définitivement si le compte n'en a pas.",
-                            "They will be moved to the server's Trash folder, or permanently deleted if none exists.",
-                        ))
+                        )
                         .size(12.5)
                         .color(Color32::from_rgb(240, 200, 204)),
                     ));
@@ -5405,10 +4815,7 @@ impl MailInspectorApp {
                     ui.horizontal(|ui| {
                         let w = (ui.available_width() - 8.0) / 2.0;
                         if ui
-                            .add(
-                                egui::Button::new(tr(self.lang, "Annuler", "Cancel"))
-                                    .min_size(egui::vec2(w, 40.0)),
-                            )
+                            .add(egui::Button::new("Annuler").min_size(egui::vec2(w, 40.0)))
                             .clicked()
                         {
                             self.confirm_bulk_delete = false;
@@ -5416,9 +4823,7 @@ impl MailInspectorApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(tr(self.lang, "Supprimer", "Delete"))
-                                        .strong()
-                                        .color(Color32::WHITE),
+                                    RichText::new("Supprimer").strong().color(Color32::WHITE),
                                 )
                                 .fill(Color32::from_rgb(170, 52, 62))
                                 .min_size(egui::vec2(w, 40.0)),
@@ -5442,13 +4847,9 @@ impl MailInspectorApp {
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(tr(
-                                self.lang,
-                                "Erreur de synchronisation IMAP :",
-                                "IMAP sync error:",
-                            ))
-                            .strong()
-                            .color(Color32::from_rgb(252, 165, 165)),
+                            RichText::new("Erreur de synchronisation IMAP :")
+                                .strong()
+                                .color(Color32::from_rgb(252, 165, 165)),
                         );
                         ui.add(
                             egui::Label::new(
@@ -5456,7 +4857,7 @@ impl MailInspectorApp {
                             )
                             .wrap(),
                         );
-                        if ui.small_button(tr(self.lang, "Fermer", "Close")).clicked() {
+                        if ui.small_button("Fermer").clicked() {
                             dismiss_error = true;
                         }
                     });
@@ -5477,13 +4878,9 @@ impl MailInspectorApp {
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(tr(
-                                self.lang,
-                                "Synchronisation partielle :",
-                                "Partial sync:",
-                            ))
-                            .strong()
-                            .color(Color32::from_rgb(250, 214, 120)),
+                            RichText::new("Synchronisation partielle :")
+                                .strong()
+                                .color(Color32::from_rgb(250, 214, 120)),
                         );
                         ui.add(
                             egui::Label::new(
@@ -5491,7 +4888,7 @@ impl MailInspectorApp {
                             )
                             .wrap(),
                         );
-                        if ui.small_button(tr(self.lang, "Fermer", "Close")).clicked() {
+                        if ui.small_button("Fermer").clicked() {
                             dismiss_warning = true;
                         }
                     });
@@ -5509,38 +4906,23 @@ impl MailInspectorApp {
                     ui.spinner();
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new(tr(
-                            self.lang,
-                            "Chargement de la boîte...",
-                            "Loading mailbox...",
-                        ))
-                        .size(14.0)
-                        .color(Color32::from_rgb(148, 160, 184)),
+                        RichText::new("Chargement de la boîte...")
+                            .size(14.0)
+                            .color(Color32::from_rgb(148, 160, 184)),
                     );
                 });
             } else if self.accounts.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new(tr(
-                            self.lang,
-                            "Aucune boîte configurée.",
-                            "No account configured.",
-                        ))
-                        .size(15.0)
-                        .color(Color32::from_rgb(148, 160, 184)),
+                        RichText::new("Aucune boîte configurée.")
+                            .size(15.0)
+                            .color(Color32::from_rgb(148, 160, 184)),
                     );
                     ui.add_space(10.0);
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new(tr(
-                                    self.lang,
-                                    "Ajouter un compte",
-                                    "Add an account",
-                                ))
-                                .size(15.0),
-                            )
-                            .min_size(egui::vec2(200.0, 44.0)),
+                            egui::Button::new(RichText::new("Ajouter un compte").size(15.0))
+                                .min_size(egui::vec2(200.0, 44.0)),
                         )
                         .clicked()
                     {
@@ -5550,13 +4932,9 @@ impl MailInspectorApp {
             } else {
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new(tr(
-                            self.lang,
-                            "Aucun message. Tire vers le bas pour actualiser.",
-                            "No messages. Pull down to refresh.",
-                        ))
-                        .size(14.0)
-                        .color(Color32::from_rgb(148, 160, 184)),
+                        RichText::new("Aucun message. Tire vers le bas pour actualiser.")
+                            .size(14.0)
+                            .color(Color32::from_rgb(148, 160, 184)),
                     );
                 });
             }
@@ -5566,13 +4944,9 @@ impl MailInspectorApp {
         if self.ptr_pull_distance > 1.0 && !self.is_syncing {
             let ratio = (self.ptr_pull_distance / PTR_THRESHOLD).clamp(0.0, 1.0);
             let label = if self.ptr_armed {
-                tr(self.lang, "Relâchez pour actualiser", "Release to refresh")
+                "Relâchez pour actualiser"
             } else {
-                tr(
-                    self.lang,
-                    "Tirez vers le bas pour actualiser",
-                    "Pull down to refresh",
-                )
+                "Tirez vers le bas pour actualiser"
             };
             Frame::new()
                 .fill(pal::SURFACE)
@@ -5641,20 +5015,18 @@ impl MailInspectorApp {
                 let block_click = self.inbox_scroll.blocks_click();
                 let selected_indices = self.selected_indices.clone();
                 let avatar_hold = self.avatar_hold;
-                let hold_consumed = self.avatar_hold_consumed;
-                let pointer_any_down = ui.input(|i| i.pointer.any_down());
                 let inbox_len = self.inbox.len();
 
                 for idx in 0..inbox_len {
                     let mail = &self.inbox[idx];
                     let subject = if mail.parsed.subject.trim().is_empty() {
-                        tr(self.lang, "(Sans objet)", "(No subject)")
+                        "(Sans objet)"
                     } else {
                         mail.parsed.subject.as_str()
                     };
                     let sender = sender_name(&mail.parsed.from);
                     let sender = if sender.is_empty() {
-                        tr(self.lang, "Expéditeur inconnu", "Unknown sender").to_string()
+                        "Expéditeur inconnu".to_string()
                     } else {
                         sender
                     };
@@ -5762,14 +5134,14 @@ impl MailInspectorApp {
 
                     // Appui long sur la ligne (ou l'avatar) → multi-sélection.
                     // Annulé si le doigt bouge trop (scroll / pull-to-refresh).
-                    let mut suppress_open = hold_consumed;
+                    let mut suppress_open = false;
                     let press_on_row = row.is_pointer_button_down_on()
                         || av_resp.as_ref().is_some_and(|a| a.is_pointer_button_down_on());
                     let press_pos = row
                         .interact_pointer_pos()
                         .or_else(|| av_resp.as_ref().and_then(|a| a.interact_pointer_pos()));
 
-                    if !hold_consumed && press_on_row && !block_click {
+                    if press_on_row && !block_click {
                         match avatar_hold {
                             Some((i, t, start_pos)) if i == idx => {
                                 let moved = press_pos
@@ -5797,10 +5169,7 @@ impl MailInspectorApp {
                     }
 
                     if multi {
-                        if av_resp.as_ref().is_some_and(|a| a.clicked())
-                            && !suppress_open
-                            && !block_click
-                        {
+                        if av_resp.as_ref().is_some_and(|a| a.clicked()) && !block_click {
                             pending_toggle = Some(idx);
                             suppress_open = true;
                         }
@@ -5837,9 +5206,6 @@ impl MailInspectorApp {
                         Some((i, _, _)) if i == h.0 => {}
                         _ => self.avatar_hold = Some(h),
                     }
-                }
-                if hold_consumed && !pointer_any_down {
-                    self.avatar_hold_consumed = false;
                 }
                 for url in logos_to_queue {
                     self.queue_remote_image(&url);
@@ -5910,6 +5276,14 @@ impl MailInspectorApp {
     }
 
     fn render_compose(&mut self, ui: &mut egui::Ui) {
+        if let Some(picker) = &mut self.file_picker {
+            if let Some(paths) = picker.show(ui.ctx()) {
+                self.file_picker = None;
+                for path in paths {
+                    self.add_attachment_from_path(&path);
+                }
+            }
+        }
         let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             self.add_attachment_from_path(file.path());
@@ -5937,20 +5311,21 @@ impl MailInspectorApp {
                 let label = |ui: &mut egui::Ui, text: &str| {
                     ui.label(RichText::new(text).size(12.0).color(pal::TEXT_DIM));
                 };
-                label(ui, tr(self.lang, "À", "To"));
+                label(ui, "À");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.compose.to).desired_width(f32::INFINITY),
                 );
                 ui.add_space(4.0);
-                label(ui, tr(self.lang, "Objet", "Subject"));
+                label(ui, "Objet");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.compose.subject)
                         .desired_width(f32::INFINITY),
                 );
                 ui.add_space(4.0);
-                label(ui, tr(self.lang, "Message", "Message"));
+                label(ui, "Message");
                 ui.add(
                     egui::TextEdit::multiline(&mut self.compose.body)
+                        .id(egui::Id::new("compose_body"))
                         .desired_width(f32::INFINITY)
                         .desired_rows(12),
                 );
@@ -5959,10 +5334,10 @@ impl MailInspectorApp {
                 let total: usize = self.compose.attachments.iter().map(|a| a.bytes.len()).sum();
                 label(
                     ui,
-                    &i18n::compose_attachments_label(
-                        self.lang,
+                    &format!(
+                        "Pièces jointes ({}) · {}",
                         self.compose.attachments.len(),
-                        &human_size(total),
+                        human_size(total)
                     ),
                 );
                 let mut remove: Option<usize> = None;
@@ -5978,7 +5353,7 @@ impl MailInspectorApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.button(tr(self.lang, "Retirer", "Remove")).clicked() {
+                                        if ui.button("Retirer").clicked() {
                                             remove = Some(i);
                                         }
                                         ui.with_layout(
@@ -6019,46 +5394,19 @@ impl MailInspectorApp {
 
                 if ui
                     .add(
-                        egui::Button::new(
-                            RichText::new(tr(self.lang, "Joindre un fichier", "Attach a file"))
-                                .size(14.0),
-                        )
-                        .min_size(egui::vec2(ui.available_width(), 44.0)),
+                        egui::Button::new(RichText::new("Joindre un fichier").size(14.0))
+                            .min_size(egui::vec2(ui.available_width(), 44.0)),
                     )
                     .clicked()
                 {
                     self.pick_attachments();
                 }
-                ui.add_space(4.0);
-                ui.collapsing(
-                    tr(self.lang, "Saisir un chemin de fichier", "Enter a file path"),
-                    |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.attach_path_input)
-                                .hint_text(tr(
-                                    self.lang,
-                                    "~/Téléchargements/document.pdf",
-                                    "~/Downloads/document.pdf",
-                                ))
-                                .desired_width(f32::INFINITY),
-                        );
-                        if ui
-                            .add(
-                                egui::Button::new(tr(self.lang, "Ajouter", "Add"))
-                                    .min_size(egui::vec2(ui.available_width(), 40.0)),
-                            )
-                            .clicked()
-                        {
-                            self.add_attachment_from_typed_path();
-                        }
-                    },
-                );
 
                 if self.is_sending {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(tr(self.lang, "Envoi en cours...", "Sending..."));
+                        ui.label("Envoi en cours...");
                     });
                 }
                 ui.add_space(24.0);
@@ -6080,21 +5428,15 @@ impl MailInspectorApp {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
-                        RichText::new(tr(
-                            self.lang,
-                            "Supprimer ce message ?",
-                            "Delete this message?",
-                        ))
-                        .size(15.0)
-                        .strong()
-                        .color(Color32::from_rgb(254, 226, 226)),
+                        RichText::new("Supprimer ce message ?")
+                            .size(15.0)
+                            .strong()
+                            .color(Color32::from_rgb(254, 226, 226)),
                     );
                     ui.add(egui::Label::new(
-                        RichText::new(tr(
-                            self.lang,
+                        RichText::new(
                             "Il sera déplacé vers la Corbeille du serveur, ou supprimé définitivement si le compte n'en a pas.",
-                            "It will be moved to the server's Trash folder, or permanently deleted if none exists.",
-                        ))
+                        )
                         .size(12.5)
                         .color(Color32::from_rgb(240, 200, 204)),
                     ));
@@ -6102,10 +5444,7 @@ impl MailInspectorApp {
                     ui.horizontal(|ui| {
                         let w = (ui.available_width() - 8.0) / 2.0;
                         if ui
-                            .add(
-                                egui::Button::new(tr(self.lang, "Annuler", "Cancel"))
-                                    .min_size(egui::vec2(w, 40.0)),
-                            )
+                            .add(egui::Button::new("Annuler").min_size(egui::vec2(w, 40.0)))
                             .clicked()
                         {
                             self.confirm_delete = false;
@@ -6113,9 +5452,7 @@ impl MailInspectorApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(tr(self.lang, "Supprimer", "Delete"))
-                                        .strong()
-                                        .color(Color32::WHITE),
+                                    RichText::new("Supprimer").strong().color(Color32::WHITE),
                                 )
                                 .fill(Color32::from_rgb(170, 52, 62))
                                 .min_size(egui::vec2(w, 40.0)),
@@ -6141,7 +5478,7 @@ impl MailInspectorApp {
         );
         let scroll_out = scroll_area.show(ui, |ui| {
                 let subject = if current.parsed.subject.trim().is_empty() {
-                    tr(self.lang, "(Sans objet)", "(No subject)")
+                    "(Sans objet)"
                 } else {
                     current.parsed.subject.as_str()
                 };
@@ -6176,7 +5513,7 @@ impl MailInspectorApp {
                         }
                         if !current.parsed.to.is_empty() {
                             ui.add(egui::Label::new(
-                                RichText::new(i18n::to_header(self.lang, &current.parsed.to))
+                                RichText::new(format!("À : {}", current.parsed.to))
                                     .size(12.0)
                                     .color(pal::TEXT_FAINT),
                             ));
@@ -6205,7 +5542,7 @@ impl MailInspectorApp {
                     if truncated {
                         ui.label(
                             RichText::new(
-                                tr(self.lang, "… source tronquée à l'affichage (pièces jointes encodées).", "… source truncated for display (encoded attachments)."),
+                                "… source tronquée à l'affichage (pièces jointes encodées).",
                             )
                             .size(12.0)
                             .color(Color32::from_rgb(250, 204, 21)),
@@ -6231,9 +5568,9 @@ impl MailInspectorApp {
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
-                        RichText::new(i18n::decoded_headers_title(
-                            self.lang,
-                            self.parsed.attachments_count,
+                        RichText::new(format!(
+                            "EN-TÊTES DÉCODÉS · {} pièce(s) jointe(s)",
+                            self.parsed.attachments_count
                         ))
                         .size(11.5)
                         .strong()
@@ -6242,25 +5579,18 @@ impl MailInspectorApp {
                     ui.add_space(6.0);
                     let date_local =
                         format_mail_date_long(self.parsed.date_ts, &self.parsed.date);
-                    let sep = tr(self.lang, " : ", ": ");
                     for (label, value) in [
-                        (tr(self.lang, "De", "From"), self.parsed.from.as_str()),
-                        (tr(self.lang, "À", "To"), self.parsed.to.as_str()),
-                        (
-                            tr(self.lang, "Date (locale)", "Date (local)"),
-                            date_local.as_str(),
-                        ),
-                        (
-                            tr(self.lang, "Date (origine)", "Date (original)"),
-                            self.parsed.date.as_str(),
-                        ),
-                        (tr(self.lang, "Sujet", "Subject"), self.parsed.subject.as_str()),
+                        ("De", self.parsed.from.as_str()),
+                        ("À", self.parsed.to.as_str()),
+                        ("Date (locale)", date_local.as_str()),
+                        ("Date (origine)", self.parsed.date.as_str()),
+                        ("Sujet", self.parsed.subject.as_str()),
                     ] {
                         if value.is_empty() {
                             continue;
                         }
                         ui.add(egui::Label::new(
-                            RichText::new(format!("{label}{sep}{value}"))
+                            RichText::new(format!("{label} : {value}"))
                                 .size(13.5)
                                 .color(Color32::from_rgb(212, 220, 236)),
                         ));
@@ -6272,19 +5602,15 @@ impl MailInspectorApp {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(tr(
-                                self.lang,
-                                "MESSAGE BRUT (.EML)",
-                                "RAW MESSAGE (.EML)",
-                            ))
-                            .size(11.5)
-                            .strong()
-                            .color(pal::TEXT_DIM),
+                            RichText::new("MESSAGE BRUT (.EML)")
+                                .size(11.5)
+                                .strong()
+                                .color(pal::TEXT_DIM),
                         );
-                        if ui.button(tr(self.lang, "Ouvrir .eml", "Open .eml")).clicked() {
+                        if ui.button("Ouvrir .eml").clicked() {
                             self.open_single_eml_in_inspector();
                         }
-                        if ui.button(tr(self.lang, "Analyser", "Analyze")).clicked() {
+                        if ui.button("Analyser").clicked() {
                             self.analyze_current();
                         }
                     });
@@ -6302,12 +5628,8 @@ impl MailInspectorApp {
                             if resp.changed() {
                                 self.inspector_raw_bytes = self.raw_input.as_bytes().to_vec();
                                 self.parsed = inspect_email(&self.inspector_raw_bytes);
-                                self.status = tr(
-                                    self.lang,
-                                    "Mis à jour (touche « Analyser » pour les images)",
-                                    "Updated (tap Analyze for images)",
-                                )
-                                .to_string();
+                                self.status =
+                                    "Mis à jour (touche « Analyser » pour les images)".to_string();
                                 self.is_error = false;
                             }
                         });
@@ -6318,21 +5640,14 @@ impl MailInspectorApp {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(tr(self.lang, "APERÇU", "PREVIEW"))
+                            RichText::new("APERÇU")
                                 .size(11.5)
                                 .strong()
                                 .color(pal::TEXT_DIM),
                         );
-                        if ui
-                            .button(tr(
-                                self.lang,
-                                "Ouvrir dans le navigateur",
-                                "Open in browser",
-                            ))
-                            .clicked()
-                        {
+                        if ui.button("Ouvrir dans le navigateur").clicked() {
                             let raw = self.inspector_raw_bytes.clone();
-                            self.open_html_in_browser(ui.ctx(), &raw);
+                            self.open_html_in_browser(&raw);
                         }
                     });
                     ui.add_space(6.0);
@@ -6361,23 +5676,16 @@ impl MailInspectorApp {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(tr(
-                        self.lang,
-                        "PRÉRÉGLAGES FOURNISSEURS",
-                        "PROVIDER PRESETS",
-                    ))
-                    .size(11.5)
-                    .strong()
-                    .color(pal::TEXT_DIM),
+                    RichText::new("PRÉRÉGLAGES FOURNISSEURS")
+                        .size(11.5)
+                        .strong()
+                        .color(pal::TEXT_DIM),
                 );
                 ui.add_space(12.0);
                 ui.label(
-                    RichText::new(i18n::backup_path(
-                        self.lang,
-                        &config_path().display().to_string(),
-                    ))
-                    .size(11.5)
-                    .color(pal::TEXT_DIM),
+                    RichText::new(format!("Sauvegarde : {}", config_path().display()))
+                        .size(11.5)
+                        .color(pal::TEXT_DIM),
                 );
             });
             ui.add_space(8.0);
@@ -6398,11 +5706,8 @@ impl MailInspectorApp {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add(
-                        egui::Button::new(
-                            RichText::new(tr(self.lang, "Exporter config", "Export config"))
-                                .size(13.0),
-                        )
-                        .min_size(egui::vec2(130.0, 32.0)),
+                        egui::Button::new(RichText::new("Exporter config").size(13.0))
+                            .min_size(egui::vec2(130.0, 32.0)),
                     )
                     .clicked()
                 {
@@ -6410,39 +5715,12 @@ impl MailInspectorApp {
                 }
                 if ui
                     .add(
-                        egui::Button::new(
-                            RichText::new(tr(self.lang, "Importer config", "Import config"))
-                                .size(13.0),
-                        )
-                        .min_size(egui::vec2(130.0, 32.0)),
+                        egui::Button::new(RichText::new("Importer config").size(13.0))
+                            .min_size(egui::vec2(130.0, 32.0)),
                     )
                     .clicked()
                 {
                     self.import_accounts_config();
-                }
-            });
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(tr(self.lang, "Langue :", "Language:"))
-                        .size(12.0)
-                        .color(pal::TEXT_DIM),
-                );
-                let mut new_pref: Option<LangPref> = None;
-                for (pref, label) in [
-                    (LangPref::Auto, i18n::lang_auto_label(self.lang)),
-                    (LangPref::Fr, "Français"),
-                    (LangPref::En, "English"),
-                ] {
-                    if ui
-                        .selectable_label(self.lang_pref == pref, label)
-                        .clicked()
-                    {
-                        new_pref = Some(pref);
-                    }
-                }
-                if let Some(pref) = new_pref {
-                    self.set_lang_pref(pref);
                 }
             });
         });
@@ -6453,24 +5731,18 @@ impl MailInspectorApp {
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new(tr(
-                        self.lang,
-                        "COMPTES CONFIGURÉS",
-                        "CONFIGURED ACCOUNTS",
-                    ))
-                    .size(11.5)
-                    .strong()
-                    .color(pal::TEXT_DIM),
+                    RichText::new("COMPTES CONFIGURÉS")
+                        .size(11.5)
+                        .strong()
+                        .color(pal::TEXT_DIM),
                 );
                 ui.add_space(8.0);
 
                 if self.accounts.is_empty() {
                     ui.label(
-                        RichText::new(tr(
-                            self.lang,
+                        RichText::new(
                             "Aucun compte enregistré. Choisis un préréglage ci-dessus, saisis tes identifiants puis clique sur « Enregistrer ».",
-                            "No account saved yet. Choose a preset above, enter your credentials, then click Save.",
-                        ))
+                        )
                         .color(Color32::from_rgb(148, 160, 184)),
                     );
                     return;
@@ -6530,7 +5802,7 @@ impl MailInspectorApp {
                         self.selected_account = idx;
                         self.draft = self.accounts[idx].clone();
                         let _ = self.persist_config();
-                        self.status = i18n::account_selected(self.lang, &self.draft.email);
+                        self.status = format!("Compte {} sélectionné", self.draft.email);
                         self.is_error = false;
                     }
                 });
@@ -6540,14 +5812,10 @@ impl MailInspectorApp {
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new(tr(
-                        self.lang,
-                        "PARAMÈTRES DU COMPTE",
-                        "ACCOUNT SETTINGS",
-                    ))
-                    .size(11.5)
-                    .strong()
-                    .color(pal::TEXT_DIM),
+                    RichText::new("PARAMÈTRES DU COMPTE")
+                        .size(11.5)
+                        .strong()
+                        .color(pal::TEXT_DIM),
                 );
                 ui.add_space(8.0);
 
@@ -6555,13 +5823,7 @@ impl MailInspectorApp {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new(tr(
-                                    self.lang,
-                                    "Enregistrer & Synchroniser",
-                                    "Save & Sync",
-                                ))
-                                .strong()
-                                .size(13.0),
+                                RichText::new("Enregistrer & Synchroniser").strong().size(13.0),
                             )
                             .fill(Color32::from_rgb(38, 86, 68))
                             .min_size(egui::vec2(188.0, 32.0)),
@@ -6570,7 +5832,6 @@ impl MailInspectorApp {
                     {
                         self.save_draft_account();
                         if !self.is_error {
-                            self.cancel_imap_sync();
                             self.all_accounts_mode = false;
                             self.page = Page::Inbox;
                             self.start_imap_sync();
@@ -6579,11 +5840,8 @@ impl MailInspectorApp {
 
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new(tr(self.lang, "Enregistrer seul", "Save only"))
-                                    .size(13.0),
-                            )
-                            .min_size(egui::vec2(128.0, 32.0)),
+                            egui::Button::new(RichText::new("Enregistrer seul").size(13.0))
+                                .min_size(egui::vec2(128.0, 32.0)),
                         )
                         .clicked()
                     {
@@ -6592,20 +5850,13 @@ impl MailInspectorApp {
 
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new(tr(self.lang, "Nouveau", "New")).size(13.0),
-                            )
-                            .min_size(egui::vec2(88.0, 32.0)),
+                            egui::Button::new(RichText::new("Nouveau").size(13.0))
+                                .min_size(egui::vec2(88.0, 32.0)),
                         )
                         .clicked()
                     {
                         self.draft = AccountConfig::from_preset(ProviderPreset::Gmail);
-                        self.status = tr(
-                            self.lang,
-                            "Nouveau brouillon de compte",
-                            "New account draft",
-                        )
-                        .to_string();
+                        self.status = "Nouveau brouillon de compte".to_string();
                         self.is_error = false;
                     }
 
@@ -6613,7 +5864,7 @@ impl MailInspectorApp {
                         .add_enabled(
                             !self.accounts.is_empty(),
                             egui::Button::new(
-                                RichText::new(tr(self.lang, "Supprimer", "Delete"))
+                                RichText::new("Supprimer")
                                     .size(13.0)
                                     .color(Color32::from_rgb(248, 113, 113)),
                             )
@@ -6632,11 +5883,12 @@ impl MailInspectorApp {
                 ui.scope(|ui| {
                     ui.style_mut().spacing.text_edit_width = ui.available_width().max(120.0);
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    ui.label(tr(self.lang, "Fournisseur :", "Provider:"));
+                    ui.label("Fournisseur :");
                     ui.text_edit_singleline(&mut self.draft.provider_name);
+                    ui.end_row();
 
                     let prev_email = self.draft.email.clone();
-                    ui.label(tr(self.lang, "Adresse e-mail :", "Email address:"));
+                    ui.label("Adresse e-mail :");
                     let email_resp = ui.text_edit_singleline(&mut self.draft.email);
                     if email_resp.changed()
                         && (self.draft.username.is_empty()
@@ -6645,11 +5897,13 @@ impl MailInspectorApp {
                     {
                         self.draft.username = self.draft.email.clone();
                     }
+                    ui.end_row();
 
-                    ui.label(tr(self.lang, "Utilisateur :", "Username:"));
+                    ui.label("Utilisateur :");
                     ui.text_edit_singleline(&mut self.draft.username);
+                    ui.end_row();
 
-                    ui.label(tr(self.lang, "Mot de passe :", "Password:"));
+                    ui.label("Mot de passe :");
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.draft.password)
@@ -6658,20 +5912,22 @@ impl MailInspectorApp {
                         );
                         if ui
                             .button(if self.show_password {
-                                tr(self.lang, "Masquer", "Hide")
+                                "Masquer"
                             } else {
-                                tr(self.lang, "Voir", "Show")
+                                "Voir"
                             })
                             .clicked()
                         {
                             self.show_password = !self.show_password;
                         }
                     });
+                    ui.end_row();
 
-                    ui.label(tr(self.lang, "Serveur IMAP :", "IMAP server:"));
+                    ui.label("Serveur IMAP :");
                     ui.text_edit_singleline(&mut self.draft.imap_host);
+                    ui.end_row();
 
-                    ui.label(tr(self.lang, "Port / Sécurité IMAP :", "IMAP port / security:"));
+                    ui.label("Port / Sécurité IMAP :");
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.draft.imap_port)
@@ -6682,11 +5938,13 @@ impl MailInspectorApp {
                                 .desired_width(ui.available_width().max(60.0)),
                         );
                     });
+                    ui.end_row();
 
-                    ui.label(tr(self.lang, "Serveur SMTP :", "SMTP server:"));
+                    ui.label("Serveur SMTP :");
                     ui.text_edit_singleline(&mut self.draft.smtp_host);
+                    ui.end_row();
 
-                    ui.label(tr(self.lang, "Port / Sécurité SMTP :", "SMTP port / security:"));
+                    ui.label("Port / Sécurité SMTP :");
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.draft.smtp_port)
@@ -6697,6 +5955,7 @@ impl MailInspectorApp {
                                 .desired_width(ui.available_width().max(60.0)),
                         );
                     });
+                    ui.end_row();
                 });
             });
         }
@@ -6715,13 +5974,11 @@ impl eframe::App for MailInspectorApp {
             let elapsed = self.last_auto_check.elapsed();
             if elapsed >= interval {
                 self.last_auto_check = Instant::now();
-                if self.page == Page::Inbox && !self.is_syncing && !self.multi_select {
+                if self.page == Page::Inbox && !self.is_syncing {
                     self.start_imap_sync();
-                    if !self.all_accounts_mode {
-                        self.start_bg_check(true);
-                    }
+                    self.start_bg_check(true);
                 } else {
-                    self.start_bg_check(self.is_syncing || self.multi_select);
+                    self.start_bg_check(self.is_syncing);
                 }
             } else {
                 let remaining = interval - elapsed;
@@ -6734,6 +5991,7 @@ impl eframe::App for MailInspectorApp {
 
         if self.vk_visible && self.vk_enabled() {
             let ctx = ui.ctx().clone();
+            let predict = self.page == Page::Compose;
             let panel = egui::Panel::bottom("virtual_keyboard")
                 .frame(
                     Frame::new()
@@ -6742,11 +6000,7 @@ impl eframe::App for MailInspectorApp {
                 )
                 .show(ui, |ui| {
                     ui.style_mut().interaction.selectable_labels = false;
-                    let (keymap, labels) = match self.lang {
-                        Lang::Fr => (vkeyboard::Keymap::Azerty, vkeyboard::KeyLabels::french()),
-                        Lang::En => (vkeyboard::Keymap::Qwerty, vkeyboard::KeyLabels::english()),
-                    };
-                    if let Some(action) = vkeyboard::show_for(ui, self.vk_layer, keymap, labels) {
+                    if let Some(action) = vkeyboard::show(ui, &mut self.kb, self.vk_layer, predict) {
                         self.vk_handle(&ctx, action);
                     }
                 });
@@ -6778,12 +6032,6 @@ impl eframe::App for MailInspectorApp {
                 }
             });
 
-        if (self.link_hold.is_some() || self.link_hold_consumed)
-            && !ui.ctx().input(|i| i.pointer.any_down())
-        {
-            self.link_hold = None;
-            self.link_hold_consumed = false;
-        }
     }
 }
 
@@ -7054,60 +6302,6 @@ mod tests {
             load_seen_mails_from(&path),
             (HashSet::new(), HashSet::new())
         );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn prune_known_mail_keys_keeps_newest_uids_per_account() {
-        let mut keys = HashSet::from([
-            "alice@example.com:uid:1".to_string(),
-            "alice@example.com:uid:2".to_string(),
-            "alice@example.com:uid:10".to_string(),
-            "alice@example.com:uid:3".to_string(),
-            "bob@example.com:uid:1".to_string(),
-        ]);
-
-        assert!(!prune_known_mail_keys_for_account(&mut keys, "alice@example.com", 4));
-        assert!(prune_known_mail_keys_for_account(&mut keys, "alice@example.com", 2));
-        assert!(keys.contains("alice@example.com:uid:10"));
-        assert!(keys.contains("alice@example.com:uid:3"));
-        assert!(!keys.contains("alice@example.com:uid:1"));
-        assert!(!keys.contains("alice@example.com:uid:2"));
-        assert!(keys.contains("bob@example.com:uid:1"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ui_prefs_round_trip_persists_lang_pref() {
-        let dir = std::env::temp_dir().join(format!(
-            "utmail_ui_prefs_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("ui_prefs.json");
-        assert_eq!(load_lang_pref_from(&path), LangPref::Auto);
-        save_lang_pref_to(&path, LangPref::En).unwrap();
-        assert_eq!(load_lang_pref_from(&path), LangPref::En);
-        assert!(!dir.join("ui_prefs.json.tmp").exists());
-        save_lang_pref_to(&path, LangPref::Fr).unwrap();
-        assert_eq!(load_lang_pref_from(&path), LangPref::Fr);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn write_private_atomic_sets_0600_mode() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = std::env::temp_dir().join(format!("utmail_priv_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("secret.json");
-
-        write_private_atomic(&path, "{}", true).unwrap();
-        let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-        assert_eq!(file_mode, 0o600);
-        assert_eq!(dir_mode, 0o700);
-        assert!(!dir.join("secret.json.tmp").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

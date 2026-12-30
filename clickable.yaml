@@ -11,3 +11,6 @@ install_root_data:
   - push-helper.json
   - push-helper
   - assets
+  - vosk
+  - micro.qml
+  - micro.py
